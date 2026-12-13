@@ -13,7 +13,7 @@ import { readFile, rename, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Bot } from '@imvu/bot';
 import { Client } from '@imvu/client';
-import { MAX_REQUESTS, cleanSettings, cooldownLeft, streamUrl } from './lib.js';
+import { MAX_REQUESTS, cleanSettings, cooldownLeft, parseEnv, streamUrl } from './lib.js';
 
 const EIGHT_BALL = [
   'Yes.', 'No.', 'Maybe.', 'Ask again later.', 'Most likely.',
@@ -57,6 +57,22 @@ const fail = (message) => {
   process.exit(1);
 };
 
+// Some hosts start the bot with `node index.js`, which does not read .env.
+// Read it here so the file works the same as `npm start`. Real environment
+// values win, so a host panel still overrides the file.
+async function loadDotEnv() {
+  const path = fileURLToPath(new URL('./.env', import.meta.url));
+  try {
+    const file = parseEnv(await readFile(path, 'utf8'));
+    for (const [key, value] of Object.entries(file)) {
+      if (process.env[key] === undefined) process.env[key] = value;
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.error(`Could not read .env: ${error.message}`);
+  }
+}
+await loadDotEnv();
+
 const username = process.env.IMVU_USERNAME;
 const password = process.env.IMVU_PASSWORD ?? '';
 const prefix = process.env.BOT_PREFIX || '!';
@@ -72,7 +88,11 @@ const envRooms = list(process.env.IMVU_ROOMS);
 const imsOnly = flags.has('--ims');
 const needsRooms = !imsOnly && !flags.has('--managed') && argRooms.length === 0 && envRooms.length === 0;
 
-if (!username) fail('IMVU_USERNAME is not set. Copy .env.example to .env and fill it in.');
+if (!username) {
+  fail(
+    'IMVU_USERNAME is not set. Put it in .env next to index.js, or in the host panel, and restart.'
+  );
+}
 if (needsRooms) fail('No rooms. Give room ids, set IMVU_ROOMS, or pass --managed or --ims.');
 
 const client = new Client();

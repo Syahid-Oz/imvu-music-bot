@@ -8,6 +8,28 @@ export const MAX_REQUESTS = 10;
 /** How long one person must wait between requests, in milliseconds. */
 export const REQUEST_COOLDOWN_MS = 30_000;
 
+/**
+ * Read a .env file into a plain object. Blank lines and lines that start with # are skipped.
+ * Quotes around a value are removed. Lines without = are skipped.
+ */
+export function parseEnv(text) {
+  const env = {};
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq < 1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let value = trimmed.slice(eq + 1).trim();
+    const quoted =
+      (value.startsWith('"') && value.endsWith('"') && value.length > 1) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length > 1);
+    if (quoted) value = value.slice(1, -1);
+    env[key] = value;
+  }
+  return env;
+}
+
 /** Milliseconds a person must still wait, 0 when they may request now. */
 export const cooldownLeft = (lastAt, now) => Math.max(0, (lastAt ?? 0) + REQUEST_COOLDOWN_MS - now);
 

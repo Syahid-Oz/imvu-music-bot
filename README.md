@@ -70,8 +70,8 @@ The full API is at https://dhkatz.github.io/imvu.js/packages/bot/.
 ## Deploy on Wispbyte
 
 1. Make a server with the **Node.js** image.
-2. Upload the files in `bot/` to the server root. Do not upload `node_modules` or `.env`.
-3. In **Startup → Server Configuration**, set `IMVU_USERNAME`, `IMVU_PASSWORD` and `IMVU_ROOMS`. Add `BOT_ADMINS`, `BOT_GREETING` or `BOT_PREFIX` if you use them. The start file is `index.js`. The server installs the packages in `package.json` by itself.
+2. Upload the files in `bot/` to the server root, or point the panel at this repo. Do not upload `node_modules`.
+3. Set `IMVU_USERNAME`, `IMVU_PASSWORD` and `IMVU_ROOMS` in **Startup → Server Configuration**, or put them in a `.env` file in the server root. Add `BOT_ADMINS`, `BOT_GREETING` or `BOT_PREFIX` if you use them. The start file is `index.js`. The server installs the packages in `package.json` by itself. The bot reads `.env` itself, because `node index.js` does not load it. A value in the panel wins over the same value in `.env`.
 4. Start the server and read the console. `Ready.` means the bot is in its rooms.
 
 Watch the CPU graph. The free plan has 512 MB RAM, and Wispbyte stops a server when its average CPU load stays above about 15%. A chat bot is light, but many rooms or a very busy room can go over. Remove rooms if the number stays high.
