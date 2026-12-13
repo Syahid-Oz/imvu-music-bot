@@ -1,8 +1,7 @@
 node_modules/
+dist/
+data/
 .env
 *.log
-xmlrpc-session.json
-settings.json
-settings.json.tmp
-cookies.json
-cookies.zip
+.DS_Store
+shots/

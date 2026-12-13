@@ -1,0 +1,44 @@
+services:
+  bot:
+    build: .
+    image: imvu-room-assistant:latest
+    container_name: imvu-room-assistant
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "3000:3000" # dashboard
+      - "3001:3001" # MP3 stream for the IMVU room radio
+    volumes:
+      - ./data:/app/data
+      - ./music:/app/music:ro # optional local audio files
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    security_opt:
+      - no-new-privileges:true
+
+  # Optional: local AI through Ollama. Start with:
+  #   docker compose --profile ollama up -d
+  # Then set AI_PROVIDER=ollama and AI_BASE_URL=http://ollama:11434 in .env.
+  ollama:
+    image: ollama/ollama:latest
+    container_name: imvu-assistant-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    volumes:
+      - ollama:/root/.ollama
+    ports:
+      - "11434:11434"
+
+volumes:
+  ollama:

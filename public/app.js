@@ -1,0 +1,1914 @@
+const state = {
+  csrf: null,
+  status: null,
+  page: 'overview',
+  logs: [],
+  scopes: [],
+  visitors: [],
+  positions: [],
+  commands: [],
+  playlists: [],
+  welcome: null,
+  socket: null,
+  autoLogs: true,
+  lastRender: 0,
+};
+
+const PAGES = [
+  { id: 'overview', label: 'Overview', icon: 'i-overview', sub: 'Live health of your room assistant', render: renderOverview },
+  { id: 'connection', label: 'IMVU Connection', icon: 'i-plug', sub: 'Account, room and reconnect controls', render: renderConnection },
+  { id: 'avatar', label: 'Avatar Management', icon: 'i-avatar', sub: 'How the bot appears in the room', render: renderAvatar },
+  { id: 'position', label: 'Position Manager', icon: 'i-move', sub: 'Saved presets and IMVU capability limits', render: renderPosition, enter: loadPositions },
+  { id: 'welcome', label: 'Welcome System', icon: 'i-hand', sub: 'Greetings for visitors', render: renderWelcome, enter: loadWelcome },
+  { id: 'ai', label: 'AI Assistant', icon: 'i-ai', sub: 'Provider, personality and behaviour', render: renderAi },
+  { id: 'music', label: 'Music Player', icon: 'i-music', sub: 'Playback engine and IMVU room radio', render: renderMusic },
+  { id: 'queue', label: 'Music Queue', icon: 'i-queue', sub: 'Queue and playlists', render: renderQueue, enter: loadPlaylists },
+  { id: 'room', label: 'Room Settings', icon: 'i-room', sub: 'Room, bot identity and command permissions', render: renderRoom, enter: loadCommands },
+  { id: 'logs', label: 'Logs', icon: 'i-logs', sub: 'Structured activity log', render: renderLogs, enter: loadLogs },
+  { id: 'config', label: 'Configuration', icon: 'i-config', sub: 'Runtime, security and maintenance', render: renderConfig, enter: loadDbInfo },
+];
+
+const $ = (selector) => document.querySelector(selector);
+
+function h(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === 'class') node.className = value;
+    else if (key === 'text') node.textContent = value;
+    else if (key === 'value') node.value = value;
+    else if (key === 'checked') node.checked = Boolean(value);
+    else if (key === 'disabled') node.disabled = Boolean(value);
+    else if (key.startsWith('on') && typeof value === 'function') node.addEventListener(key.slice(2), value);
+    else if (key === 'html') node.innerHTML = value;
+    else node.setAttribute(key, value);
+  }
+  const add = (child) => {
+    if (child === null || child === undefined || child === false) return;
+    if (Array.isArray(child)) child.forEach(add);
+    else if (child instanceof Node) node.appendChild(child);
+    else node.appendChild(document.createTextNode(String(child)));
+  };
+  children.forEach(add);
+  return node;
+}
+
+function icon(name) {
+  return h('svg', { 'aria-hidden': 'true' }, h('use', { href: `#${name}` }));
+}
+
+async function api(path, options = {}) {
+  const headers = { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) };
+  if (options.method && options.method !== 'GET' && state.csrf) headers['x-csrf-token'] = state.csrf;
+  const response = await fetch(path, { ...options, headers, body: options.body ? JSON.stringify(options.body) : undefined });
+  if (response.status === 401) {
+    showLogin();
+    throw new Error('Not signed in');
+  }
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok) throw new Error((data && (data.error || data.message)) || `Request failed (${response.status})`);
+  return data;
+}
+
+function toast(message, kind = 'ok') {
+  const node = h('div', { class: `toast ${kind === 'err' ? 'err' : 'ok'}` }, message);
+  $('#toasts').appendChild(node);
+  setTimeout(() => node.remove(), kind === 'err' ? 6500 : 4000);
+}
+
+function fmtDuration(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  const d = Math.floor(s / 86400);
+  const hh = Math.floor((s % 86400) / 3600);
+  const mm = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  if (d > 0) return `${d}d ${hh}h`;
+  if (hh > 0) return `${hh}h ${mm}m`;
+  if (mm > 0) return `${mm}m ${ss}s`;
+  return `${ss}s`;
+}
+
+function fmtMs(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '0:00';
+  const total = Math.floor(ms / 1000);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function relTime(iso) {
+  if (!iso) return '—';
+  const diff = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (diff < 0) return 'just now';
+  if (diff < 60) return `${Math.floor(diff)}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function statePill(stateValue) {
+  const map = {
+    online: ['ok', 'Online'],
+    connecting: ['warn', 'Connecting'],
+    authenticating: ['warn', 'Signing in'],
+    joining: ['warn', 'Joining room'],
+    reconnecting: ['warn', 'Reconnecting'],
+    offline: ['', 'Offline'],
+    disabled: ['', 'Disabled'],
+    unconfigured: ['bad', 'Not configured'],
+    error: ['bad', 'Error'],
+  };
+  const [cls, label] = map[stateValue] || ['', stateValue || 'Unknown'];
+  return h('span', { class: `pill ${cls}` }, label);
+}
+
+function card(title, subtitle, ...body) {
+  return h(
+    'div',
+    { class: 'card' },
+    h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, title), subtitle ? h('p', {}, subtitle) : null)),
+    ...body,
+  );
+}
+
+function statCard(label, value, sub, cls = '') {
+  return h(
+    'div',
+    { class: 'card stat' },
+    h('span', { class: 'label' }, label),
+    h('span', { class: `value ${cls}` }, value),
+    sub ? h('span', { class: 'sub' }, sub) : null,
+  );
+}
+
+function kvRow(label, value) {
+  const node = value instanceof Node ? value : h('span', { class: 'mono' }, value === undefined || value === null || value === '' ? '—' : String(value));
+  return h('div', {}, h('span', {}, label), node);
+}
+
+function notReady() {
+  return h('div', { class: 'card' }, h('p', { class: 'muted' }, 'Waiting for the first status update from the server…'));
+}
+
+/* ---------------------------------- Overview --------------------------------- */
+
+function renderOverview(S) {
+  if (!S) return notReady();
+  const imvu = S.imvu;
+  const music = S.music;
+  const track = music.track;
+  const activity = state.logs.slice(0, 8);
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'grid cols-4' },
+      statCard('IMVU', statePill(imvu.state), imvu.account ? `${imvu.account.displayName} (@${imvu.account.username})` : imvu.lastError || 'No account'),
+      statCard('Room', imvu.room.joined ? imvu.room.name || imvu.room.id : 'Not joined', imvu.room.joined ? `${imvu.room.occupancy} visitor${imvu.room.occupancy === 1 ? '' : 's'} · ${imvu.room.id}` : 'Configure a room id'),
+      statCard('AI assistant', S.ai.enabled ? 'On' : 'Off', `${S.ai.provider}${S.ai.provider !== 'none' ? ` · ${S.ai.model}` : ''}`),
+      statCard('Music', music.enabled ? (music.state === 'playing' ? 'Playing' : music.state) : 'Disabled', track ? `${track.title}${track.artist ? ` — ${track.artist}` : ''}` : 'Queue is empty'),
+    ),
+    h(
+      'div',
+      { class: 'grid cols-4' },
+      statCard('Listeners', String(music.stream.listeners), music.audibleInImvu ? 'Audible in IMVU' : 'Not reaching IMVU'),
+      statCard('Queue', String(music.queueLength), 'Pending tracks'),
+      statCard('Visitors', String(S.counts.visitors), 'Stored visitor records'),
+      statCard('Uptime', fmtDuration(S.system.uptimeSeconds), `${S.system.memoryMb} MB RSS · Node ${S.system.node}`),
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Live in the room',
+        imvu.room.joined ? `${imvu.participantsOnline} present` : 'Bot is not in a room',
+        imvu.participants.length
+          ? h(
+              'div',
+              { class: 'list' },
+              imvu.participants.slice(0, 14).map((p) =>
+                h(
+                  'div',
+                  { class: 'list-row' },
+                  h('span', { class: 'grow' }, p.displayName || p.username || p.userId),
+                  h('span', { class: 'tag gray' }, p.seatNumber !== null ? `seat ${p.seatNumber}` : 'standing'),
+                ),
+              ),
+            )
+          : h('p', { class: 'muted' }, imvu.room.joined ? 'No participants are visible right now.' : 'Join a room to see visitors here.'),
+      ),
+      card(
+        'Recent activity',
+        'From the structured log',
+        activity.length
+          ? h(
+              'div',
+              { class: 'list' },
+              activity.map((entry) =>
+                h(
+                  'div',
+                  { class: 'list-row' },
+                  h('span', { class: `lvl ${entry.level}` }, entry.level),
+                  h('span', { class: 'grow' }, entry.message),
+                  h('span', { class: 'muted mono' }, relTime(entry.ts)),
+                ),
+              ),
+            )
+          : h('p', { class: 'muted' }, 'No log entries yet.'),
+      ),
+    ),
+    h(
+      'div',
+      { class: 'card' },
+      h('div', { class: 'card-head' }, h('h2', {}, 'Quick actions')),
+      h(
+        'div',
+        { class: 'btn-row' },
+        h('button', { class: 'btn', onclick: () => navigate('connection') }, 'Manage connection'),
+        h('button', { class: 'btn', onclick: () => navigate('music') }, 'Open player'),
+        h(
+          'button',
+          {
+            class: 'btn',
+            onclick: async () => {
+              try {
+                await api('/api/imvu/reconnect', { method: 'POST' });
+                toast('Reconnect started');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          'Reconnect IMVU',
+        ),
+        h(
+          'button',
+          {
+            class: 'btn',
+            onclick: async () => {
+              try {
+                const result = await api('/api/settings', {
+                  method: 'PATCH',
+                  body: { settings: { 'ai.enabled': !S.ai.enabled } },
+                });
+                toast(result.settings.ai.enabled ? 'AI enabled' : 'AI disabled');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          S.ai.enabled ? 'Disable AI' : 'Enable AI',
+        ),
+      ),
+    ),
+  );
+}
+
+/* --------------------------------- Connection -------------------------------- */
+
+function renderConnection(S) {
+  if (!S) return notReady();
+  const imvu = S.imvu;
+  const caps = imvu.capabilities;
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'grid cols-3' },
+      statCard('Connection', statePill(imvu.state), imvu.lastError || 'No errors'),
+      statCard('Account', imvu.account ? `@${imvu.account.username}` : 'Not signed in', imvu.account ? imvu.account.displayName : 'Set IMVU_USERNAME / IMVU_PASSWORD'),
+      statCard('Room', imvu.room.joined ? imvu.room.name || imvu.room.id : 'Not joined', imvu.room.joined ? `${imvu.room.occupancy}/${imvu.room.capacity} · ${imvu.room.type || 'classic'}` : 'Use the form below'),
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Account details',
+        'Credentials stay in the environment, never in the database',
+        h(
+          'div',
+          { class: 'kv' },
+          kvRow('State', statePill(imvu.state)),
+          kvRow('Username', imvu.account ? `@${imvu.account.username}` : imvu.credentialsConfigured ? 'Configured, not signed in' : 'Missing'),
+          kvRow('User id', imvu.account?.userId || '—'),
+          kvRow('Display name', imvu.account?.displayName || '—'),
+          kvRow('Room id', imvu.room.id || '—'),
+          kvRow('Room owner', imvu.room.owner || '—'),
+          kvRow('Connected since', imvu.connectedAt ? relTime(imvu.connectedAt) : '—'),
+          kvRow('Reconnect attempts', String(imvu.reconnectAttempts)),
+          kvRow('Last event', imvu.lastEventAt ? relTime(imvu.lastEventAt) : '—'),
+          kvRow('Session cookies', imvu.cookieSessionPath),
+        ),
+      ),
+      card(
+        'Join a room',
+        'Use the room id from the IMVU room URL or the room page',
+        h(
+          'form',
+          {
+            class: 'grid',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const input = event.target.elements.roomId;
+              try {
+                await api('/api/imvu/join', { method: 'POST', body: { roomId: input.value.trim() } });
+                toast('Joining room…');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          h('label', {}, 'Room id', h('input', { name: 'roomId', placeholder: '12345678-1', value: state.status?.settings?.imvu?.roomId || '' })),
+          h(
+            'div',
+            { class: 'btn-row' },
+            h('button', { class: 'btn primary', type: 'submit' }, 'Join room'),
+            h(
+              'button',
+              {
+                class: 'btn',
+                type: 'button',
+                onclick: async () => {
+                  try {
+                    await api('/api/imvu/leave', { method: 'POST' });
+                    toast('Left the room');
+                  } catch (error) {
+                    toast(error.message, 'err');
+                  }
+                },
+              },
+              'Leave room',
+            ),
+            h(
+              'button',
+              {
+                class: 'btn',
+                type: 'button',
+                onclick: async () => {
+                  try {
+                    await api('/api/imvu/reconnect', { method: 'POST' });
+                    toast('Reconnecting');
+                  } catch (error) {
+                    toast(error.message, 'err');
+                  }
+                },
+              },
+              'Reconnect',
+            ),
+          ),
+          h('p', { class: 'muted' }, 'The dashboard never shows the password or session cookies.'),
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Say something in the room',
+        'Sends as the bot account',
+        h(
+          'form',
+          {
+            class: 'row',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const input = event.target.elements.text;
+              try {
+                await api('/api/imvu/say', { method: 'POST', body: { text: input.value } });
+                input.value = '';
+                toast('Message sent');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          h('label', { style: 'flex:1 1 100%' }, 'Message', h('input', { name: 'text', placeholder: 'Hello room!', maxlength: '900' })),
+          h('button', { class: 'btn primary', type: 'submit' }, 'Send'),
+        ),
+      ),
+      card(
+        'Room radio',
+        'IMVU’s supported room audio mechanism',
+        h(
+          'div',
+          { class: 'kv' },
+          kvRow('Supported', imvu.radio.supported ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag red' }, 'No')),
+          kvRow('On air', imvu.radio.playing ? h('span', { class: 'tag green' }, 'Playing') : h('span', { class: 'tag gray' }, 'Stopped')),
+          kvRow('Station URL', imvu.radio.stationUrl || '—'),
+          kvRow('Station name', imvu.radio.stationName || '—'),
+          imvu.radio.lastError ? kvRow('Last error', imvu.radio.lastError) : null,
+        ),
+        h(
+          'div',
+          { class: 'btn-row', style: 'margin-top:14px' },
+          h(
+            'button',
+            {
+              class: 'btn',
+              onclick: async () => {
+                try {
+                  const result = await api('/api/music/radio/push', { method: 'POST' });
+                  toast('Room radio updated');
+                  void result;
+                } catch (error) {
+                  toast(error.message, 'err');
+                }
+              },
+            },
+            'Push bot stream',
+          ),
+          h(
+            'button',
+            {
+              class: 'btn',
+              onclick: async () => {
+                try {
+                  await api('/api/music/radio/start', { method: 'POST' });
+                  toast('Radio on air');
+                } catch (error) {
+                  toast(error.message, 'err');
+                }
+              },
+            },
+            'Start radio',
+          ),
+          h(
+            'button',
+            {
+              class: 'btn',
+              onclick: async () => {
+                try {
+                  await api('/api/music/radio/stop', { method: 'POST' });
+                  toast('Radio stopped');
+                } catch (error) {
+                  toast(error.message, 'err');
+                }
+              },
+            },
+            'Stop radio',
+          ),
+        ),
+      ),
+    ),
+    card(
+      'What the IMVU API supports',
+      'Investigated against @imvu/client 0.3 and IMVU’s published scripting docs',
+      ...[
+        ['Chat presence', caps.chatPresence.supported, caps.chatPresence.detail],
+        ['Avatar rendering', caps.avatar.supported, caps.avatar.detail],
+        ['Avatar position', caps.position.supported, caps.position.detail],
+        ['Outfit changes', caps.outfit.supported, caps.outfit.detail],
+        ['Room radio', caps.radio.supported, caps.radio.detail],
+      ].map(([label, supported, detail]) =>
+        h(
+          'div',
+          { class: 'cap' },
+          h(
+            'div',
+            { class: 'cap-head' },
+            supported ? h('span', { class: 'tag green' }, 'Supported') : h('span', { class: 'tag amber' }, 'Not supported'),
+            h('span', {}, label),
+          ),
+          h('p', {}, detail),
+        ),
+      ),
+    ),
+  );
+}
+
+/* ----------------------------------- Avatar ---------------------------------- */
+
+function renderAvatar(S) {
+  if (!S) return notReady();
+  const imvu = S.imvu;
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'banner' },
+      h('b', {}, 'Real presence, limited control. '),
+      'The bot signs in as its own IMVU account and joins the room chat, so visitors see that account join and read its messages. IMVU does not give third-party clients a way to render or steer the 3D avatar body. Its look is the one saved on the account in the IMVU client.',
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Bot account',
+        'Identity used in the room',
+        h(
+          'div',
+          { class: 'now' },
+          h(
+            'div',
+            { class: 'art' },
+            imvu.account?.avatarUrl ? h('img', { src: imvu.account.avatarUrl, alt: 'Bot avatar' }) : icon('i-avatar'),
+          ),
+          h(
+            'div',
+            {},
+            h('div', { class: 'track-title' }, imvu.account?.displayName || S.settings.bot.name),
+            h('div', { class: 'track-artist' }, imvu.account ? `@${imvu.account.username}` : 'Not signed in'),
+            h('div', { class: 'inline', style: 'margin-top:10px' }, statePill(imvu.state), h('span', { class: 'tag gray' }, `id ${imvu.account?.userId || '—'}`)),
+          ),
+        ),
+        h(
+          'div',
+          { class: 'kv', style: 'margin-top:16px' },
+          kvRow('Avatar image', imvu.account?.avatarUrl ? h('a', { href: imvu.account.avatarUrl, target: '_blank', rel: 'noreferrer' }, 'Open image') : '—'),
+          kvRow('Portrait', imvu.account?.avatarPortrait ? h('a', { href: imvu.account.avatarPortrait, target: '_blank', rel: 'noreferrer' }, 'Open portrait') : '—'),
+          kvRow('Room presence', imvu.room.joined ? h('span', { class: 'tag green' }, 'In room chat') : h('span', { class: 'tag gray' }, 'Not joined')),
+          kvRow('3D avatar control', h('span', { class: 'tag amber' }, 'Not available')),
+        ),
+      ),
+      card(
+        'What you can change',
+        'From the IMVU client, not this dashboard',
+        h(
+          'div',
+          { class: 'list' },
+          h('div', { class: 'list-row' }, h('span', { class: 'grow' }, 'Outfit and products'), h('span', { class: 'tag amber' }, 'IMVU client only')),
+          h('div', { class: 'list-row' }, h('span', { class: 'grow' }, 'Avatar pose / seated state'), h('span', { class: 'tag amber' }, 'Room client')),
+          h('div', { class: 'list-row' }, h('span', { class: 'grow' }, 'Display name shown in chat'), h('span', { class: 'tag green' }, 'From account')),
+          h('div', { class: 'list-row' }, h('span', { class: 'grow' }, 'Position presets'), h('span', { class: 'tag gray' }, 'Saved as reference')),
+        ),
+        h(
+          'p',
+          { class: 'muted', style: 'margin-top:14px' },
+          'The API can read the account’s look URL and outfit product ids, but no write endpoint exists for changing worn products. Changing them in the IMVU client is the supported path.',
+        ),
+      ),
+    ),
+    card(
+      'Visibility checklist',
+      'What this bot really confirms',
+      h(
+        'div',
+        { class: 'kv' },
+        kvRow('Account signed in', imvu.account ? 'Yes' : 'No'),
+        kvRow('Joined the room chat', imvu.room.joined ? 'Yes' : 'No'),
+        kvRow('Visitors can see the account in chat', imvu.room.joined ? 'Yes — IMVU shows joined accounts' : 'No'),
+        kvRow('Bot claims physical 3D presence', 'No — never reported'),
+        kvRow('Avatar stays visible', 'Depends on the IMVU client; the bot keeps the chat session alive'),
+      ),
+    ),
+  );
+}
+
+/* ---------------------------------- Position --------------------------------- */
+
+async function loadPositions() {
+  try {
+    const data = await api('/api/positions');
+    state.positions = data.positions || [];
+    state.positionLimit = data.limitation;
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+function renderPosition(S) {
+  if (!S) return notReady();
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'banner' },
+      h('b', {}, 'Avatar positioning is not supported by the IMVU API. '),
+      'IMVU exposes no X/Y/Z or rotation control for avatars to third-party clients. You can save named presets here for reference, but applying them is impossible and the bot will not pretend otherwise. Only IMVU room scripts (VIP Live Room alpha) can move a presenter to a seat node, and that is not reachable from this API.',
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Save a preset',
+        'Stored in SQLite; no movement is attempted',
+        h(
+          'form',
+          {
+            class: 'form-grid',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const form = event.target;
+              const body = {
+                name: form.elements.name.value,
+                x: Number(form.elements.x.value || 0),
+                y: Number(form.elements.y.value || 0),
+                z: Number(form.elements.z.value || 0),
+                rotation: Number(form.elements.rotation.value || 0),
+                seat: form.elements.seat.value === '' ? null : Number(form.elements.seat.value),
+                isDefault: form.elements.isDefault.checked,
+              };
+              try {
+                await api('/api/positions', { method: 'POST', body });
+                toast('Preset saved (not applied — IMVU has no positioning API)');
+                form.reset();
+                await loadPositions();
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          h('label', { class: 'span2' }, 'Preset name', h('input', { name: 'name', placeholder: 'Stage centre', required: true })),
+          h('label', {}, 'Position X', h('input', { name: 'x', type: 'number', step: '0.01', value: '0' })),
+          h('label', {}, 'Position Y', h('input', { name: 'y', type: 'number', step: '0.01', value: '0' })),
+          h('label', {}, 'Position Z', h('input', { name: 'z', type: 'number', step: '0.01', value: '0' })),
+          h('label', {}, 'Rotation (degrees)', h('input', { name: 'rotation', type: 'number', step: '1', value: '0' })),
+          h('label', {}, 'Seat number (optional)', h('input', { name: 'seat', type: 'number', step: '1' })),
+          h('label', { class: 'span2 check' }, h('input', { name: 'isDefault', type: 'checkbox' }), 'Make this the default preset'),
+          h('div', { class: 'span2 inline' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save position')),
+        ),
+      ),
+      card(
+        'Status',
+        'Capability report',
+        h(
+          'div',
+          { class: 'kv' },
+          kvRow('Position API', h('span', { class: 'tag red' }, 'Unsupported')),
+          kvRow('Presets saved', String(state.positions.length)),
+          kvRow('Apply behaviour', 'Returns a documented error, never fakes success'),
+          kvRow('Alternative', 'IMVU room scripts (seat nodes only)'),
+        ),
+      ),
+    ),
+    card(
+      'Saved presets',
+      `${state.positions.length} preset${state.positions.length === 1 ? '' : 's'}`,
+      state.positions.length
+        ? h(
+            'table',
+            { class: 'table' },
+            h('thead', {}, h('tr', {}, ['Name', 'X', 'Y', 'Z', 'Rotation', 'Seat', 'Default', ''].map((t) => h('th', {}, t)))),
+            h(
+              'tbody',
+              {},
+              state.positions.map((p) =>
+                h(
+                  'tr',
+                  {},
+                  h('td', {}, p.name),
+                  h('td', { class: 'mono' }, String(p.x)),
+                  h('td', { class: 'mono' }, String(p.y)),
+                  h('td', { class: 'mono' }, String(p.z)),
+                  h('td', { class: 'mono' }, `${p.rotation}°`),
+                  h('td', {}, p.seat === null ? '—' : String(p.seat)),
+                  h('td', {}, p.is_default ? h('span', { class: 'tag green' }, 'Default') : h('span', { class: 'tag gray' }, '—')),
+                  h(
+                    'td',
+                    { class: 'actions' },
+                    h(
+                      'button',
+                      {
+                        class: 'btn small',
+                        onclick: async () => {
+                          try {
+                            await api(`/api/positions/${p.id}/apply`, { method: 'POST' });
+                          } catch (error) {
+                            toast(error.message, 'err');
+                          }
+                        },
+                      },
+                      'Apply',
+                    ),
+                    ' ',
+                    h(
+                      'button',
+                      {
+                        class: 'btn small',
+                        onclick: async () => {
+                          await api(`/api/positions/${p.id}/default`, { method: 'POST' });
+                          toast('Default preset updated');
+                          await loadPositions();
+                        },
+                      },
+                      'Default',
+                    ),
+                    ' ',
+                    h(
+                      'button',
+                      {
+                        class: 'btn small danger',
+                        onclick: async () => {
+                          if (!confirm(`Delete preset “${p.name}”?`)) return;
+                          await api(`/api/positions/${p.id}`, { method: 'DELETE' });
+                          await loadPositions();
+                        },
+                      },
+                      'Delete',
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : h('p', { class: 'muted' }, 'No presets yet. Save one above.'),
+    ),
+  );
+}
+
+/* ---------------------------------- Welcome ---------------------------------- */
+
+async function loadWelcome() {
+  try {
+    state.welcome = await api('/api/welcome');
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+function renderWelcome(S) {
+  if (!S) return notReady();
+  const welcome = S.welcome;
+  const templates = (state.welcome && state.welcome.templates) || welcome.templates || [];
+  const languages = ['en', 'es', 'fr', 'de', 'pt', 'it', 'nl', 'pl', 'tr', 'ru', 'ja', 'ko', 'zh'];
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'grid cols-3' },
+      statCard('Welcome system', welcome.enabled ? 'On' : 'Off', `${welcome.language} · ${welcome.cooldownMinutes} min cooldown`),
+      statCard('Greetings sent', String(welcome.stats.greetingsSent), welcome.stats.lastGreetingAt ? `Last ${relTime(welcome.stats.lastGreetingAt)}` : 'None yet'),
+      statCard('Skipped', String(welcome.stats.skipped), 'Cooldown or disabled'),
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Behaviour',
+        'Saved immediately',
+        h(
+          'form',
+          {
+            class: 'form-grid',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const form = event.target;
+              try {
+                await api('/api/settings', {
+                  method: 'PATCH',
+                  body: {
+                    settings: {
+                      'welcome.enabled': form.elements.enabled.checked,
+                      'welcome.language': form.elements.language.value,
+                      'welcome.cooldownMinutes': Number(form.elements.cooldown.value),
+                      'welcome.personalize': form.elements.personalize.checked,
+                      'welcome.random': form.elements.random.checked,
+                      'welcome.useAi': form.elements.useAi.checked,
+                    },
+                  },
+                });
+                toast('Welcome settings saved');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          h('label', { class: 'span2 check' }, h('input', { name: 'enabled', type: 'checkbox', checked: welcome.enabled }), 'Enable automatic welcomes'),
+          h(
+            'label',
+            {},
+            'Language',
+            h('select', { name: 'language' }, languages.map((code) => h('option', { value: code, selected: welcome.language === code }, code))),
+          ),
+          h('label', {}, 'Cooldown per visitor (minutes)', h('input', { name: 'cooldown', type: 'number', min: '0', value: welcome.cooldownMinutes })),
+          h('label', { class: 'check' }, h('input', { name: 'personalize', type: 'checkbox', checked: welcome.personalize }), 'Use the visitor’s name'),
+          h('label', { class: 'check' }, h('input', { name: 'random', type: 'checkbox', checked: welcome.random }), 'Pick a random template'),
+          h('label', { class: 'span2 check' }, h('input', { name: 'useAi', type: 'checkbox', checked: welcome.useAi }), 'Let the AI write the welcome (falls back to templates)'),
+          h('div', { class: 'span2' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save settings')),
+        ),
+        h('p', { class: 'muted', style: 'margin-top:12px' }, 'Placeholders: {username}, {displayname}, {room}, {count}, {returning}.'),
+      ),
+      card(
+        'Add a template',
+        'Shown at random when it matches the language',
+        h(
+          'form',
+          {
+            class: 'grid',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const form = event.target;
+              try {
+                await api('/api/welcome/messages', {
+                  method: 'POST',
+                  body: { language: form.elements.language.value, template: form.elements.template.value },
+                });
+                form.reset();
+                toast('Template added');
+                await loadWelcome();
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          h(
+            'label',
+            {},
+            'Language',
+            h('select', { name: 'language' }, languages.map((code) => h('option', { value: code }, code))),
+          ),
+          h('label', {}, 'Message', h('textarea', { name: 'template', placeholder: 'Hey {username}, welcome! Enjoy the music.', required: true, maxlength: '300' })),
+          h('button', { class: 'btn primary', type: 'submit' }, 'Add template'),
+        ),
+      ),
+    ),
+    card(
+      'Templates',
+      `${templates.length} total`,
+      h(
+        'div',
+        { class: 'list' },
+        templates.map((template) =>
+          h(
+            'div',
+            { class: 'list-row' },
+            h('span', { class: 'tag gray' }, template.language),
+            h('span', { class: 'grow' }, template.template),
+            h(
+              'button',
+              {
+                class: 'btn small',
+                onclick: async () => {
+                  await api(`/api/welcome/messages/${template.id}`, { method: 'PATCH', body: { enabled: !template.enabled } });
+                  await loadWelcome();
+                },
+              },
+              template.enabled ? 'Disable' : 'Enable',
+            ),
+            h(
+              'button',
+              {
+                class: 'btn small danger',
+                onclick: async () => {
+                  await api(`/api/welcome/messages/${template.id}`, { method: 'DELETE' });
+                  await loadWelcome();
+                },
+              },
+              'Delete',
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+/* ------------------------------------- AI ------------------------------------ */
+
+function renderAi(S) {
+  if (!S) return notReady();
+  const ai = S.ai;
+  const cfg = S.settings.ai;
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'grid cols-4' },
+      statCard('AI assistant', ai.enabled ? 'On' : 'Off', `${ai.provider} · ${ai.model}`),
+      statCard('Requests', String(ai.requests), `${ai.replies} replies · ${ai.ignored} ignored`),
+      statCard('Errors', String(ai.errors), ai.lastError || 'No errors'),
+      statCard('Last reply', ai.lastReplyAt ? relTime(ai.lastReplyAt) : '—', ai.configured ? 'Provider configured' : 'No API key'),
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Provider and behaviour',
+        'OpenAI-compatible or local Ollama',
+        h(
+          'form',
+          {
+            class: 'form-grid',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const form = event.target;
+              const settingsPatch = {
+                'ai.enabled': form.elements.enabled.checked,
+                'ai.provider': form.elements.provider.value,
+                'ai.baseUrl': form.elements.baseUrl.value,
+                'ai.model': form.elements.model.value,
+                'ai.temperature': Number(form.elements.temperature.value),
+                'ai.chattiness': Number(form.elements.chattiness.value),
+                'ai.cooldownMs': Number(form.elements.cooldown.value),
+                'ai.rateLimit': Number(form.elements.rateLimit.value),
+                'ai.maxContext': Number(form.elements.maxContext.value),
+                'ai.systemPrompt': form.elements.systemPrompt.value,
+              };
+              if (form.elements.apiKey.value.trim()) settingsPatch['ai.apiKey'] = form.elements.apiKey.value.trim();
+              try {
+                await api('/api/settings', { method: 'PATCH', body: { settings: settingsPatch } });
+                toast('AI settings saved');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          h('label', { class: 'span2 check' }, h('input', { name: 'enabled', type: 'checkbox', checked: cfg.enabled }), 'Enable AI chat in the room'),
+          h(
+            'label',
+            {},
+            'Provider',
+            h(
+              'select',
+              { name: 'provider' },
+              ['openai', 'ollama', 'none'].map((provider) => h('option', { value: provider, selected: cfg.provider === provider }, provider === 'openai' ? 'OpenAI-compatible' : provider === 'ollama' ? 'Ollama (local)' : 'None')),
+            ),
+          ),
+          h('label', {}, 'Model', h('input', { name: 'model', value: cfg.model, placeholder: 'gpt-4o-mini or llama3.2' })),
+          h('label', { class: 'span2' }, 'Base URL', h('input', { name: 'baseUrl', value: cfg.baseUrl, placeholder: 'https://api.openai.com/v1 or http://127.0.0.1:11434' })),
+          h('label', { class: 'span2' }, 'API key (leave blank to keep)', h('input', { name: 'apiKey', type: 'password', placeholder: cfg.apiKeyHint || 'sk-…' })),
+          h('label', {}, 'Temperature', h('input', { name: 'temperature', type: 'number', step: '0.05', min: '0', max: '2', value: cfg.temperature })),
+          h('label', {}, 'Chattiness (0–1)', h('input', { name: 'chattiness', type: 'number', step: '0.05', min: '0', max: '1', value: cfg.chattiness })),
+          h('label', {}, 'Per-user cooldown (ms)', h('input', { name: 'cooldown', type: 'number', min: '0', step: '500', value: cfg.cooldownMs })),
+          h('label', {}, 'Replies per minute', h('input', { name: 'rateLimit', type: 'number', min: '1', max: '30', value: cfg.rateLimit })),
+          h('label', {}, 'Context lines', h('input', { name: 'maxContext', type: 'number', min: '0', max: '40', value: cfg.maxContext })),
+          h('label', { class: 'span2' }, 'System prompt', h('textarea', { name: 'systemPrompt', rows: '5' }, cfg.systemPrompt)),
+          h('div', { class: 'span2 btn-row' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save AI settings')),
+        ),
+      ),
+      card(
+        'Test the provider',
+        'Sends one short completion',
+        h(
+          'form',
+          {
+            class: 'grid',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const form = event.target;
+              const out = form.querySelector('.test-output');
+              out.textContent = 'Testing…';
+              try {
+                const result = await api('/api/ai/test', { method: 'POST', body: { prompt: form.elements.prompt.value } });
+                out.textContent = result.reply;
+              } catch (error) {
+                out.textContent = `Error: ${error.message}`;
+              }
+            },
+          },
+          h('label', {}, 'Prompt', h('input', { name: 'prompt', value: 'Say hello to the room in one short sentence.' })),
+          h('button', { class: 'btn', type: 'submit' }, 'Run test'),
+          h('div', { class: 'mono-block test-output' }, 'No test run yet.'),
+        ),
+        h('h3', { style: 'margin:18px 0 8px' }, 'How replies are decided'),
+        h(
+          'ul',
+          { class: 'muted', style: 'margin:0;padding-left:18px;font-size:12.5px;line-height:1.7' },
+          h('li', {}, 'Mentions of the bot name or whispers always get a reply (rate limited).'),
+          h('li', {}, 'Questions and greetings get a reply only some of the time, based on chattiness.'),
+          h('li', {}, 'Plain statements are ignored so the bot does not answer every line.'),
+          h('li', {}, 'Per-user cooldown, a 1.5s speaking gap and a per-minute cap stop spam.'),
+          h('li', {}, 'Replies are checked against recent lines and regenerated once if duplicated.'),
+        ),
+        h(
+          'button',
+          {
+            class: 'btn small',
+            style: 'margin-top:14px',
+            onclick: async () => {
+              await api('/api/ai/reset', { method: 'POST' });
+              toast('Conversation context cleared');
+            },
+          },
+          'Clear conversation context',
+        ),
+      ),
+    ),
+  );
+}
+
+/* ----------------------------------- Music ----------------------------------- */
+
+function renderMusic(S) {
+  if (!S) return notReady();
+  const music = S.music;
+  const track = music.track;
+  const stream = music.stream;
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'banner ' + (music.audibleInImvu ? '' : 'blue'), style: music.audibleInImvu ? 'border-color:rgba(61,220,151,.35);background:rgba(61,220,151,.07);color:#c8f7e2' : '' },
+      h('b', {}, music.audibleInImvu ? 'Audible in IMVU. ' : 'Not yet audible in IMVU. '),
+      music.audibleNote,
+    ),
+    music.lastError
+      ? h(
+          'div',
+          { class: 'banner', style: 'border-color:rgba(255,99,99,.4);background:rgba(255,99,99,.08);color:#ffd7d7' },
+          h('b', {}, 'Last music error. '),
+          music.lastError,
+        )
+      : null,
+    card(
+      'Now playing',
+      music.pipeline || 'Playback engine idle',
+      h(
+        'div',
+        { class: 'now' },
+        h('div', { class: 'art' }, track && track.thumbnail ? h('img', { src: track.thumbnail, alt: '' }) : icon('i-music')),
+        h(
+          'div',
+          {},
+          h('div', { class: 'track-title' }, track ? track.title : 'Nothing playing'),
+          h('div', { class: 'track-artist' }, track ? track.artist || (track.isLive ? 'Live stream' : 'Unknown artist') : 'Queue a track to start'),
+          h(
+            'div',
+            { class: 'inline', style: 'margin-top:8px' },
+            h('span', { class: `pill ${music.state === 'playing' ? 'ok' : music.state === 'error' ? 'bad' : 'warn'}` }, music.state),
+            h('span', { class: 'tag gray' }, `volume ${music.volume}%`),
+            h('span', { class: 'tag gray' }, `repeat ${music.repeat}`),
+            music.shuffle ? h('span', { class: 'tag gray' }, 'shuffle on') : null,
+            track?.requestedBy ? h('span', { class: 'tag gray' }, `by ${track.requestedBy}`) : null,
+          ),
+          h('div', { class: 'progress' }, h('div', { style: `width:${Math.round((music.progress || 0) * 100)}%` })),
+          h(
+            'div',
+            { class: 'times' },
+            h('span', {}, fmtMs(music.positionMs)),
+            h('span', {}, track?.durationMs ? fmtMs(track.durationMs) : track?.isLive ? 'LIVE' : '—'),
+          ),
+          h(
+            'div',
+            { class: 'controls' },
+            actionButton('⏮', 'previous'),
+            actionButton(music.state === 'playing' ? '⏸' : '▶', music.state === 'playing' ? 'pause' : 'resume'),
+            actionButton('⏭', 'skip'),
+            actionButton('⏹', 'stop'),
+            actionButton('⇄', 'shuffle'),
+            actionButton('↻', 'repeat'),
+          ),
+          h(
+            'div',
+            { class: 'vol' },
+            h('span', { class: 'muted mono' }, 'VOL'),
+            h('input', {
+              type: 'range',
+              min: '0',
+              max: '150',
+              value: String(music.volume),
+              onchange: async (event) => {
+                try {
+                  await api('/api/music/action', { method: 'POST', body: { action: 'volume', value: Number(event.target.value) } });
+                  toast(`Volume ${event.target.value}%`);
+                } catch (error) {
+                  toast(error.message, 'err');
+                }
+              },
+            }),
+            h('span', { class: 'mono' }, `${music.volume}%`),
+          ),
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Queue a track',
+        'YouTube, direct audio, radio streams or local files',
+        h(
+          'form',
+          {
+            class: 'row',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const input = event.target.elements.input;
+              const button = event.target.querySelector('button');
+              button.disabled = true;
+              try {
+                await api('/api/music/play', { method: 'POST', body: { input: input.value.trim() } });
+                input.value = '';
+                toast('Added to queue');
+              } catch (error) {
+                toast(error.message, 'err');
+              } finally {
+                button.disabled = false;
+              }
+            },
+          },
+          h('label', { style: 'flex:1 1 100%' }, 'Song or URL', h('input', { name: 'input', placeholder: 'Song name, https://youtube.com/watch?v=…, or /music/file.mp3', required: true })),
+          h('button', { class: 'btn primary', type: 'submit' }, 'Play / queue'),
+        ),
+        h('p', { class: 'muted', style: 'margin-top:10px' }, 'Playback runs on this server. For IMVU visitors to hear it, the room radio must point at the public stream URL below.'),
+        h('h3', { style: 'margin:18px 0 8px' }, 'Stream endpoints'),
+        h('div', { class: 'kv' },
+          kvRow('Local URL', h('span', { class: 'mono-block' }, stream.localUrl)),
+          kvRow('Public URL', h('span', { class: 'mono-block' }, stream.publicUrl)),
+          kvRow('Public URL configured', stream.publicUrlConfigured ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag amber' }, 'No')),
+          kvRow('Stream server', stream.listening ? h('span', { class: 'tag green' }, `Listening :${stream.port}`) : h('span', { class: 'tag red' }, 'Down')),
+          kvRow('Listeners', String(stream.listeners)),
+        ),
+      ),
+      card(
+        'IMVU integration',
+        'Room radio control',
+        h(
+          'form',
+          {
+            class: 'grid',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const mode = event.target.elements.mode.value;
+              try {
+                await api('/api/music/action', { method: 'POST', body: { action: 'mode', value: mode } });
+                toast(`Music mode: ${mode}`);
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          h(
+            'label',
+            {},
+            'Mode',
+            h(
+              'select',
+              { name: 'mode' },
+              h('option', { value: 'radio', selected: music.mode === 'radio' }, 'Radio — control the IMVU room radio'),
+              h('option', { value: 'local', selected: music.mode === 'local' }, 'Local — engine only, IMVU not touched'),
+            ),
+          ),
+          h('div', { class: 'check' }, h('input', { type: 'checkbox', checked: music.radioPush ? music.radioPush.lastPushedUrl === stream.publicUrl : false, disabled: true }), 'Auto-push stream to the room radio on track change'),
+          h('button', { class: 'btn', type: 'submit' }, 'Save mode'),
+        ),
+        h(
+          'div',
+          { class: 'kv', style: 'margin-top:14px' },
+          kvRow('Radio available', S.imvu.radio.supported ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag amber' }, 'No')),
+          kvRow('Radio on air', S.imvu.radio.playing ? h('span', { class: 'tag green' }, 'Playing') : h('span', { class: 'tag gray' }, 'Stopped')),
+          kvRow('Station URL', S.imvu.radio.stationUrl || '—'),
+          kvRow('Last push', music.radioPush?.lastPushedAt ? relTime(music.radioPush.lastPushedAt) : 'Never'),
+          music.radioPush?.lastError ? kvRow('Push error', music.radioPush.lastError) : null,
+          music.lastError ? kvRow('Player error', music.lastError) : null,
+        ),
+        h(
+          'div',
+          { class: 'btn-row', style: 'margin-top:14px' },
+          h(
+            'button',
+            {
+              class: 'btn primary',
+              onclick: async () => {
+                try {
+                  await api('/api/music/radio/push', { method: 'POST' });
+                  toast('Pushed stream to the IMVU radio');
+                } catch (error) {
+                  toast(error.message, 'err');
+                }
+              },
+            },
+            'Push to IMVU radio',
+          ),
+          h(
+            'button',
+            {
+              class: 'btn',
+              onclick: async () => {
+                try {
+                  await api('/api/music/radio/start', { method: 'POST' });
+                  toast('Radio on air');
+                } catch (error) {
+                  toast(error.message, 'err');
+                }
+              },
+            },
+            'Radio on',
+          ),
+          h(
+            'button',
+            {
+              class: 'btn',
+              onclick: async () => {
+                try {
+                  await api('/api/music/radio/stop', { method: 'POST' });
+                  toast('Radio off');
+                } catch (error) {
+                  toast(error.message, 'err');
+                }
+              },
+            },
+            'Radio off',
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+function actionButton(label, action) {
+  return h(
+    'button',
+    {
+      class: 'btn',
+      title: action,
+      onclick: async () => {
+        try {
+          await api('/api/music/action', { method: 'POST', body: { action } });
+        } catch (error) {
+          toast(error.message, 'err');
+        }
+      },
+    },
+    label,
+  );
+}
+
+/* ----------------------------------- Queue ----------------------------------- */
+
+async function loadPlaylists() {
+  try {
+    const data = await api('/api/playlists');
+    state.playlists = data.playlists || [];
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+function renderQueue(S) {
+  if (!S) return notReady();
+  const queue = S.music.queue || [];
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'grid cols-3' },
+      statCard('Playing', S.music.track ? S.music.track.title : 'Nothing', S.music.track?.artist || ''),
+      statCard('Queue', `${S.music.queueLength} / ${S.music.maxQueue ?? 50}`, 'Pending tracks'),
+      statCard('Playlists', String(state.playlists.length), 'Saved collections'),
+    ),
+    card(
+      'Upcoming tracks',
+      `Order is the play order. The oldest song is removed when the queue is full (limit ${S.music.maxQueue ?? 50}).`,
+      queue.length
+        ? h(
+            'table',
+            { class: 'table' },
+            h('thead', {}, h('tr', {}, ['#', 'Title', 'Artist', 'Duration', 'Requested by', ''].map((t) => h('th', {}, t)))),
+            h(
+              'tbody',
+              {},
+              queue.map((item, index) =>
+                h(
+                  'tr',
+                  {},
+                  h('td', { class: 'mono' }, String(index + 1)),
+                  h('td', {}, item.title || item.input),
+                  h('td', { class: 'muted' }, item.artist || '—'),
+                  h('td', { class: 'mono' }, item.duration_ms ? fmtMs(item.duration_ms) : '—'),
+                  h('td', { class: 'muted' }, item.requested_by || '—'),
+                  h(
+                    'td',
+                    { class: 'actions' },
+                    h(
+                      'button',
+                      {
+                        class: 'btn small danger',
+                        onclick: async () => {
+                          await api(`/api/music/queue/${item.id}`, { method: 'DELETE' });
+                          toast('Removed from queue');
+                        },
+                      },
+                      'Remove',
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : h('p', { class: 'muted' }, 'The queue is empty. Add a track from the player or below.'),
+      h(
+        'form',
+        {
+          class: 'row',
+          style: 'margin-top:14px',
+          onsubmit: async (event) => {
+            event.preventDefault();
+            const input = event.target.elements.input;
+            try {
+              await api('/api/music/play', { method: 'POST', body: { input: input.value.trim() } });
+              input.value = '';
+              toast('Queued');
+            } catch (error) {
+              toast(error.message, 'err');
+            }
+          },
+        },
+        h('label', { style: 'flex:1 1 100%' }, 'Add a track', h('input', { name: 'input', placeholder: 'Song name or URL', required: true })),
+        h('button', { class: 'btn', type: 'submit' }, 'Add'),
+      ),
+    ),
+    card(
+      'Playlists',
+      'Load a whole playlist into the queue',
+      h(
+        'form',
+        {
+          class: 'row',
+          onsubmit: async (event) => {
+            event.preventDefault();
+            const name = event.target.elements.name.value.trim();
+            try {
+              await api('/api/playlists', { method: 'POST', body: { name } });
+              event.target.reset();
+              await loadPlaylists();
+            } catch (error) {
+              toast(error.message, 'err');
+            }
+          },
+        },
+        h('label', { style: 'flex:1 1 160px' }, 'New playlist', h('input', { name: 'name', placeholder: 'Chill mix', required: true })),
+        h('button', { class: 'btn', type: 'submit' }, 'Create'),
+      ),
+      h(
+        'div',
+        { class: 'list', style: 'margin-top:14px' },
+        state.playlists.length
+          ? state.playlists.map((playlist) =>
+              h(
+                'div',
+                { class: 'card', style: 'padding:14px' },
+                h(
+                  'div',
+                  { class: 'card-head', style: 'margin-bottom:10px' },
+                  h('div', {}, h('h2', {}, playlist.name), h('p', {}, `${playlist.items.length} tracks`)),
+                  h(
+                    'div',
+                    { class: 'btn-row' },
+                    h(
+                      'button',
+                      {
+                        class: 'btn small',
+                        onclick: async () => {
+                          try {
+                            const result = await api(`/api/playlists/${playlist.id}/load`, { method: 'POST' });
+                            toast(`Queued ${result.queued} tracks`);
+                          } catch (error) {
+                            toast(error.message, 'err');
+                          }
+                        },
+                      },
+                      'Load',
+                    ),
+                    h(
+                      'button',
+                      {
+                        class: 'btn small danger',
+                        onclick: async () => {
+                          if (!confirm(`Delete playlist “${playlist.name}”?`)) return;
+                          await api(`/api/playlists/${playlist.id}`, { method: 'DELETE' });
+                          await loadPlaylists();
+                        },
+                      },
+                      'Delete',
+                    ),
+                  ),
+                ),
+                playlist.items.length
+                  ? h('div', { class: 'list' }, playlist.items.map((item) =>
+                      h('div', { class: 'list-row' },
+                        h('span', { class: 'grow' }, item.title || item.input),
+                        h('button', {
+                          class: 'btn small danger',
+                          onclick: async () => {
+                            await api(`/api/playlists/items/${item.id}`, { method: 'DELETE' });
+                            await loadPlaylists();
+                          },
+                        }, 'Remove'),
+                      ),
+                    ))
+                  : h('p', { class: 'muted' }, 'No tracks yet.'),
+                h(
+                  'form',
+                  {
+                    class: 'row',
+                    style: 'margin-top:10px',
+                    onsubmit: async (event) => {
+                      event.preventDefault();
+                      const input = event.target.elements.input;
+                      try {
+                        await api(`/api/playlists/${playlist.id}/items`, { method: 'POST', body: { input: input.value.trim() } });
+                        input.value = '';
+                        await loadPlaylists();
+                      } catch (error) {
+                        toast(error.message, 'err');
+                      }
+                    },
+                  },
+                  h('label', { style: 'flex:1 1 180px' }, 'Add track', h('input', { name: 'input', placeholder: 'URL or title', required: true })),
+                  h('button', { class: 'btn small', type: 'submit' }, 'Add'),
+                ),
+              ),
+            )
+          : h('p', { class: 'muted' }, 'No playlists yet.'),
+      ),
+    ),
+  );
+}
+
+/* -------------------------------- Room settings ------------------------------- */
+
+async function loadCommands() {
+  try {
+    const data = await api('/api/commands');
+    state.commands = data.commands || [];
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+function renderRoom(S) {
+  if (!S) return notReady();
+  const cfg = S.settings;
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Bot identity',
+        'Chat prefix changes apply on the next reconnect',
+        h(
+          'form',
+          {
+            class: 'form-grid',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const form = event.target;
+              try {
+                await api('/api/settings', {
+                  method: 'PATCH',
+                  body: {
+                    settings: {
+                      'bot.name': form.elements.name.value,
+                      'bot.prefix': form.elements.prefix.value,
+                      'imvu.ownerId': form.elements.ownerId.value,
+                    },
+                  },
+                });
+                toast('Bot identity saved');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          h('label', { class: 'span2' }, 'Bot name (used for AI triggers)', h('input', { name: 'name', value: cfg.bot.name })),
+          h('label', {}, 'Command prefix', h('input', { name: 'prefix', value: cfg.bot.prefix, maxlength: '3' })),
+          h('label', {}, 'Owner IMVU user id', h('input', { name: 'ownerId', value: cfg.bot.ownerId, placeholder: '123456789' })),
+          h('div', { class: 'span2' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save identity')),
+        ),
+      ),
+      card(
+        'Room',
+        'Bot connects to one room at a time',
+        h(
+          'form',
+          {
+            class: 'form-grid',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const form = event.target;
+              try {
+                await api('/api/settings', {
+                  method: 'PATCH',
+                  body: {
+                    settings: {
+                      'imvu.roomId': form.elements.roomId.value,
+                      'imvu.roomName': form.elements.roomName.value,
+                      'imvu.autoJoin': form.elements.autoJoin.checked,
+                      'imvu.enabled': form.elements.enabled.checked,
+                    },
+                  },
+                });
+                toast('Room settings saved. Reconnect to apply a new room.');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          h('label', { class: 'span2' }, 'Room id', h('input', { name: 'roomId', value: cfg.imvu.roomId, placeholder: '12345678-1' })),
+          h('label', { class: 'span2' }, 'Room label', h('input', { name: 'roomName', value: cfg.imvu.roomName, placeholder: 'Main hangout' })),
+          h('label', { class: 'check span2' }, h('input', { name: 'autoJoin', type: 'checkbox', checked: cfg.imvu.autoJoin }), 'Join automatically on startup and reconnect'),
+          h('label', { class: 'check span2' }, h('input', { name: 'enabled', type: 'checkbox', checked: cfg.imvu.enabled }), 'Enable the IMVU connection'),
+          h('div', { class: 'span2' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save room settings')),
+        ),
+      ),
+    ),
+    card(
+      'Command permissions',
+      `Prefix ${cfg.bot.prefix} · visitors only get the roles you allow`,
+      h(
+        'table',
+        { class: 'table' },
+        h('thead', {}, h('tr', {}, ['Command', 'Minimum role', ''])),
+        h(
+          'tbody',
+          {},
+          state.commands.map((entry) =>
+            h(
+              'tr',
+              {},
+              h('td', { class: 'mono' }, `${cfg.bot.prefix}${entry.command}`),
+              h(
+                'td',
+                {},
+                h(
+                  'select',
+                  {
+                    onchange: async (event) => {
+                      try {
+                        await api(`/api/commands/${encodeURIComponent(entry.command)}`, {
+                          method: 'PUT',
+                          body: { role: event.target.value },
+                        });
+                        toast('Permission updated');
+                      } catch (error) {
+                        toast(error.message, 'err');
+                      }
+                    },
+                  },
+                  ['everyone', 'moderator', 'owner', 'admin'].map((role) =>
+                    h('option', { value: role, selected: entry.role === role }, role),
+                  ),
+                ),
+              ),
+              h('td', { class: 'muted' }, entry.role === 'everyone' ? 'All visitors' : entry.role === 'moderator' ? 'Room moderators' : entry.role === 'owner' ? 'Room owner + bot admins' : 'Bot admins'),
+            ),
+          ),
+        ),
+      ),
+      h('p', { class: 'muted', style: 'margin-top:10px' }, 'Roles follow the room hierarchy: everyone < moderator < owner < admin. Position and configuration commands default to owner.'),
+    ),
+  );
+}
+
+/* ------------------------------------ Logs ----------------------------------- */
+
+async function loadLogs() {
+  try {
+    const level = $('#logLevel')?.value || 'all';
+    const scope = $('#logScope')?.value || 'all';
+    const data = await api(`/api/logs?limit=250&level=${encodeURIComponent(level)}&scope=${encodeURIComponent(scope)}`);
+    state.logs = data.logs || [];
+    state.scopes = data.scopes || [];
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+function renderLogs() {
+  const levels = ['all', 'debug', 'info', 'warn', 'error'];
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'card' },
+      h(
+        'div',
+        { class: 'row' },
+        h('label', {}, 'Level', h('select', { id: 'logLevel', onchange: () => loadLogs() }, levels.map((l) => h('option', { value: l }, l)))),
+        h('label', {}, 'Scope', h('select', { id: 'logScope', onchange: () => loadLogs() }, ['all', ...state.scopes].map((s) => h('option', { value: s }, s)))),
+        h('button', { class: 'btn', onclick: () => loadLogs() }, 'Refresh'),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: state.autoLogs, onchange: (event) => { state.autoLogs = event.target.checked; } }), 'Auto refresh'),
+      ),
+    ),
+    card(
+      'Activity log',
+      `${state.logs.length} entries (newest first, max 5000 stored)`,
+      h(
+        'div',
+        {},
+        state.logs.length
+          ? state.logs.map((entry) =>
+              h(
+                'div',
+                { class: 'log-line' },
+                h('span', { class: 'muted mono' }, new Date(entry.ts).toLocaleTimeString()),
+                h('span', { class: `lvl ${entry.level}` }, entry.level),
+                h('span', { class: 'scope muted' }, entry.scope),
+                h('span', {}, entry.message),
+              ),
+            )
+          : h('p', { class: 'muted' }, 'No log entries for this filter.'),
+      ),
+    ),
+  );
+}
+
+/* --------------------------------- Configuration ------------------------------ */
+
+async function loadDbInfo() {
+  try {
+    state.dbInfo = await api('/api/system/db');
+  } catch {
+    state.dbInfo = null;
+  }
+  renderPage();
+}
+
+function renderConfig(S) {
+  if (!S) return notReady();
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Runtime',
+        'Read-only view of the running process',
+        h(
+          'div',
+          { class: 'kv' },
+          kvRow('Version', S.version),
+          kvRow('Environment', S.system.env),
+          kvRow('Node', S.system.node),
+          kvRow('Uptime', fmtDuration(S.system.uptimeSeconds)),
+          kvRow('Memory', `${S.system.memoryMb} MB`),
+          kvRow('Data directory', S.system.dataDir),
+          kvRow('Dashboard port', String(S.system.dashboardPort)),
+          kvRow('SQLite', state.dbInfo ? state.dbInfo.sqlite : '—'),
+        ),
+      ),
+      card(
+        'Secrets and security',
+        'Values are never printed in the dashboard',
+        h(
+          'div',
+          { class: 'kv' },
+          kvRow('IMVU username', S.settings.imvu.username || 'Not set'),
+          kvRow('IMVU password', 'Environment only'),
+          kvRow('AI API key', S.settings.ai.hasApiKey ? `Stored encrypted (${S.settings.ai.apiKeyHint})` : 'Not set'),
+          kvRow('Dashboard auth', 'Session cookie + CSRF token'),
+          kvRow('Login rate limit', '8 attempts / 15 min'),
+          kvRow('Session lifetime', '12 hours'),
+        ),
+      ),
+    ),
+    card(
+      'Generate a password hash',
+      'For ADMIN_PASSWORD_HASH in your environment file',
+      h(
+        'form',
+        {
+          class: 'row',
+          onsubmit: async (event) => {
+            event.preventDefault();
+            const input = event.target.elements.password;
+            const out = event.target.querySelector('.hash-out');
+            try {
+              const result = await api('/api/tools/password-hash', { method: 'POST', body: { password: input.value } });
+              out.textContent = result.hash;
+            } catch (error) {
+              out.textContent = error.message;
+            }
+          },
+        },
+        h('label', { style: 'flex:1 1 240px' }, 'New password', h('input', { name: 'password', type: 'password', minlength: '8', required: true })),
+        h('button', { class: 'btn', type: 'submit' }, 'Hash'),
+        h('div', { class: 'mono-block hash-out', style: 'flex:1 1 100%' }, 'Hash appears here.'),
+      ),
+    ),
+    card(
+      'Deployment notes',
+      'What the bot can and cannot do',
+      h(
+        'div',
+        { class: 'banner blue' },
+        'Music reaches IMVU visitors only through the room radio (web_radio). The stream must be publicly reachable over HTTPS in MP3 format. Run this container behind a reverse proxy with TLS, or set MUSIC_PUBLIC_STREAM_URL to a public HTTPS URL that forwards to the stream port.',
+      ),
+      h(
+        'p',
+        { class: 'muted', style: 'margin-top:12px' },
+        'Avatar movement, outfit changes and 3D rendering are not available through the IMVU API. The Position page stores presets only and never claims the avatar moved.',
+      ),
+    ),
+    card(
+      'Maintenance',
+      'These actions affect the live bot',
+      h(
+        'div',
+        { class: 'btn-row' },
+        h(
+          'button',
+          {
+            class: 'btn',
+            onclick: async () => {
+              try {
+                await api('/api/imvu/reconnect', { method: 'POST' });
+                toast('Reconnect requested');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          'Reconnect IMVU',
+        ),
+        h(
+          'button',
+          {
+            class: 'btn',
+            onclick: async () => {
+              await api('/api/ai/reset', { method: 'POST' });
+              toast('AI context cleared');
+            },
+          },
+          'Clear AI context',
+        ),
+        h(
+          'button',
+          {
+            class: 'btn danger',
+            onclick: async () => {
+              try {
+                await api('/api/music/action', { method: 'POST', body: { action: 'stop' } });
+                toast('Music stopped');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          'Stop music',
+        ),
+      ),
+    ),
+  );
+}
+
+/* ---------------------------------- App shell --------------------------------- */
+
+function navigate(page) {
+  const target = PAGES.find((p) => p.id === page) ? page : 'overview';
+  state.page = target;
+  location.hash = target;
+  scrollToTop();
+  renderNav();
+  renderPage();
+  const config = PAGES.find((p) => p.id === target);
+  if (config && config.enter) config.enter();
+}
+
+function renderNav() {
+  const nav = $('#nav');
+  nav.replaceChildren(
+    ...PAGES.map((page) =>
+      h(
+        'button',
+        { class: page.id === state.page ? 'active' : '', onclick: () => navigate(page.id), title: page.label },
+        icon(page.icon),
+        h('span', {}, page.label),
+      ),
+    ),
+  );
+  const page = PAGES.find((p) => p.id === state.page);
+  $('#pageTitle').textContent = page.label;
+  $('#pageSub').textContent = page.sub;
+}
+
+function renderPage() {
+  const page = PAGES.find((p) => p.id === state.page) || PAGES[0];
+  $('#view').replaceChildren(page.render(state.status));
+  state.lastRender = Date.now();
+}
+
+function scrollToTop() {
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
+function updateChrome() {
+  const S = state.status;
+  if (!S) return;
+  const imvu = S.imvu;
+  const online = imvu.state === 'online';
+  const cls = online ? 'ok' : imvu.state === 'error' || imvu.state === 'unconfigured' ? 'bad' : 'warn';
+  $('#connPill').className = `pill ${cls}`;
+  $('#connPill').textContent = online ? `Online · ${imvu.room.name || imvu.room.id || 'room'}` : imvu.state;
+  $('#sideDot').className = `dot ${online ? 'online' : imvu.state === 'error' ? 'off' : 'warn'}`;
+  $('#sideState').textContent = online ? `In ${imvu.room.name || imvu.room.id}` : imvu.state;
+  $('#uptime').textContent = `up ${fmtDuration(S.system.uptimeSeconds)}`;
+  $('#brandName').textContent = S.settings.bot.name || 'Room Assistant';
+  $('#brandMark').textContent = (S.settings.bot.name || 'R').slice(0, 1).toUpperCase();
+}
+
+function setStatus(data) {
+  state.status = data;
+  updateChrome();
+  const active = document.activeElement;
+  const editing = active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) && $('#view').contains(active);
+  const page = state.page;
+  if (!editing && Date.now() - state.lastRender > 900) {
+    if (['overview', 'connection', 'avatar', 'music', 'config'].includes(page)) renderPage();
+    else if (page === 'logs' && state.autoLogs) loadLogs();
+  }
+}
+
+function connectSocket() {
+  if (state.socket) state.socket.close();
+  const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
+  const socket = new WebSocket(`${protocol}://${location.host}/ws`);
+  state.socket = socket;
+  socket.onmessage = (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      if (payload.type === 'status' && payload.data) setStatus(payload.data);
+    } catch {
+      /* ignore malformed frames */
+    }
+  };
+  socket.onclose = () => {
+    state.socket = null;
+    setTimeout(() => {
+      if (!$('#shell').classList.contains('hidden')) connectSocket();
+    }, 4000);
+  };
+}
+
+function showLogin() {
+  $('#login').classList.remove('hidden');
+  $('#shell').classList.add('hidden');
+  if (state.socket) {
+    state.socket.close();
+    state.socket = null;
+  }
+}
+
+async function showDashboard() {
+  $('#login').classList.add('hidden');
+  $('#shell').classList.remove('hidden');
+  renderNav();
+  navigate(location.hash.replace('#', '') || 'overview');
+  connectSocket();
+  try {
+    const status = await api('/api/status');
+    setStatus(status);
+  } catch {
+    /* socket will deliver status */
+  }
+}
+
+async function boot() {
+  $('#loginForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.target;
+    $('#loginError').textContent = '';
+    try {
+      const result = await api('/api/auth/login', {
+        method: 'POST',
+        body: { username: form.elements.username.value, password: form.elements.password.value },
+        headers: {},
+      });
+      state.csrf = result.csrf;
+      form.reset();
+      await showDashboard();
+    } catch (error) {
+      $('#loginError').textContent = error.message;
+    }
+  });
+
+  $('#logout').addEventListener('click', async () => {
+    try {
+      await api('/api/auth/logout', { method: 'POST' });
+    } catch {
+      /* ignore */
+    }
+    state.csrf = null;
+    showLogin();
+  });
+
+  window.addEventListener('hashchange', () => {
+    const page = location.hash.replace('#', '');
+    if (page && page !== state.page && PAGES.some((p) => p.id === page)) navigate(page);
+  });
+
+  try {
+    const session = await api('/api/auth/session');
+    if (session.authenticated) {
+      state.csrf = session.csrf;
+      await showDashboard();
+    } else {
+      showLogin();
+    }
+  } catch {
+    showLogin();
+  }
+}
+
+boot();

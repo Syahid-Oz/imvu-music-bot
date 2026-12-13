@@ -1,15 +1,46 @@
 {
-  "name": "imvu-bot",
+  "name": "imvu-room-assistant",
   "version": "1.0.0",
   "private": true,
+  "description": "Self-hosted IMVU room assistant bot: welcome messages, AI chat, music engine and web dashboard",
   "type": "module",
-  "description": "An IMVU chat bot built on @imvu/bot.",
+  "main": "index.js",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
-    "start": "node --env-file-if-exists=.env index.js",
-    "test": "node --test test.js"
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "migrate": "tsx src/db/migrate.ts",
+    "hash-password": "tsx src/tools/hash-password.ts",
+    "check-imvu": "tsx src/tools/check-imvu.ts"
   },
   "dependencies": {
     "@imvu/bot": "^0.1.2",
-    "@imvu/client": "^0.3.0"
+    "@imvu/client": "^0.3.0",
+    "@imvu/rest": "^0.1.0",
+    "better-sqlite3": "^13.2.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "ws": "^8.18.0",
+    "zod": "^3.24.1"
+  },
+  "allowScripts": {
+    "better-sqlite3": true,
+    "@ffmpeg-installer/linux-x64": true,
+    "esbuild": true
+  },
+  "optionalDependencies": {
+    "@ffmpeg-installer/ffmpeg": "^1.1.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.10.5",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
   }
 }
