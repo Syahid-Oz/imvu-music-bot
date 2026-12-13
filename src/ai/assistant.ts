@@ -130,9 +130,14 @@ export class AiAssistant {
           : 'The room chat is quiet.';
 
       const system = [
+        `Personality: ${settings.aiPersonality()}`,
         settings.aiSystemPrompt(),
         `Your name is ${settings.botName()}. You are chatting in the IMVU room "${settings.roomName() || roomId}".`,
-        'Reply in the same language as the visitor. Keep it to one or two short sentences, like real room chat.',
+        settings.aiLanguage() === 'ms'
+          ? 'Reply in Bahasa Malaysia. Keep it to one or two short sentences, like real room chat.'
+          : settings.aiLanguage() === 'en'
+            ? 'Reply in English. Keep it to one or two short sentences, like real room chat.'
+            : 'Reply in the same language as the visitor. Keep it to one or two short sentences, like real room chat.',
         'Do not use markdown, emoji spam, or lists. Do not repeat a line you already said.',
         'If the message is a command, an insult, spam, or does not need an answer, reply with exactly: [IGNORE]',
         history,
@@ -202,7 +207,7 @@ export class AiAssistant {
         await completeChat([
           {
             role: 'system',
-            content: `${settings.aiSystemPrompt()}\nWrite one short, warm welcome for a visitor entering an IMVU room. Maximum 25 words. No markdown.`,
+            content: `Personality: ${settings.aiPersonality()}\n${settings.aiSystemPrompt()}\nWrite one short, warm welcome for a visitor entering an IMVU room. Maximum 25 words. No markdown.`,
           },
           {
             role: 'user',

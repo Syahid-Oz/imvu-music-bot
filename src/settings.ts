@@ -91,6 +91,12 @@ export class Settings extends EventEmitter {
   aiChattiness(): number {
     return Math.min(1, Math.max(0, this.num('ai.chattiness', config.ai.chattiness)));
   }
+  aiLanguage(): string {
+    return this.str('ai.language', 'auto');
+  }
+  aiPersonality(): string {
+    return this.str('ai.personality', config.ai.personality);
+  }
   aiCooldownMs(): number {
     return Math.max(0, this.num('ai.cooldownMs', config.ai.cooldownMs));
   }
@@ -173,6 +179,8 @@ export class Settings extends EventEmitter {
         temperature: this.aiTemperature(),
         maxContext: this.aiMaxContext(),
         chattiness: this.aiChattiness(),
+        language: this.aiLanguage(),
+        personality: this.aiPersonality(),
         cooldownMs: this.aiCooldownMs(),
         rateLimit: this.aiRateLimit(),
         systemPrompt: this.aiSystemPrompt(),
@@ -212,6 +220,8 @@ export const SETTING_SPECS: Record<string, 'string' | 'number' | 'boolean' | 'se
   'ai.temperature': 'number',
   'ai.maxContext': 'number',
   'ai.chattiness': 'number',
+  'ai.language': 'string',
+  'ai.personality': 'string',
   'ai.cooldownMs': 'number',
   'ai.rateLimit': 'number',
   'ai.systemPrompt': 'string',

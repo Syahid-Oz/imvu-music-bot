@@ -171,9 +171,29 @@ export function createHttpServer(app: AssistantApp): http.Server {
     }
     const [x, y, z, rotation] = nums as [number, number, number, number];
     const seat = body.seat === undefined || body.seat === null || body.seat === '' ? null : Number(body.seat);
-    const row = app.positions.save({ name: name.slice(0, 60), x, y, z, rotation, seat, isDefault: Boolean(body.isDefault) });
+    const furnishingId = body.furnishingId === undefined || body.furnishingId === null || body.furnishingId === '' ? null : String(body.furnishingId);
+    const roomId = body.roomId === undefined || body.roomId === null || body.roomId === '' ? (app.imvu.roomId || null) : String(body.roomId);
+    const row = app.positions.save({ name: name.slice(0, 60), x, y, z, rotation, seat, furnishingId, roomId, isDefault: Boolean(body.isDefault) });
     res.status(201).json({ position: row, applied: false, note: 'Saved only. IMVU has no avatar positioning API.' });
   });
+
+  server.patch(
+    '/api/positions/:id',
+    wrap(async (req, res) => {
+      const id = Number(req.params.id);
+      const body = req.body as Record<string, unknown>;
+      if (typeof body.name === 'string' && body.name.trim()) {
+        const row = app.positions.rename(id, body.name);
+        if (!row) {
+          res.status(404).json({ error: 'Position not found.' });
+          return;
+        }
+        res.json({ position: row });
+        return;
+      }
+      res.status(400).json({ error: 'A new name is required.' });
+    }),
+  );
 
   server.post('/api/positions/:id/default', (req, res) => {
     app.positions.setDefault(Number(req.params.id));
@@ -252,6 +272,78 @@ export function createHttpServer(app: AssistantApp): http.Server {
     }),
   );
 
+  server.get(
+    '/api/imvu/presence',
+    wrap(async (_req, res) => {
+      res.json({ presence: app.imvu.presence(), check: await app.imvu.checkPresence() });
+    }),
+  );
+
+  server.post(
+    '/api/imvu/account/refresh',
+    wrap(async (_req, res) => {
+      const account = await app.imvu.refreshAccount();
+      res.json({ account, presence: app.imvu.presence() });
+    }),
+  );
+
+  server.get(
+    '/api/imvu/product/:id',
+    wrap(async (req, res) => {
+      const product = await app.imvu.lookupProduct(String(req.params.id));
+      if (!product) {
+        res.status(404).json({ error: 'Product not found or not readable.' });
+        return;
+      }
+      res.json({ product });
+    }),
+  );
+
+  server.get(
+    '/api/imvu/furnishing/validate',
+    wrap(async (req, res) => {
+      const furniId = String((req.query as { id?: string }).id ?? '');
+      res.json({ validation: app.imvu.validateFurnishing(furniId) });
+    }),
+  );
+
+  server.get(
+    '/api/imvu/outfit',
+    wrap(async (_req, res) => {
+      res.json({ outfit: await app.imvu.currentOutfit() });
+    }),
+  );
+
+  // ---- Outfit presets ----
+  server.get('/api/outfits', (_req, res) => {
+    res.json({ presets: app.outfitPresets.list() });
+  });
+
+  server.post('/api/outfits', (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const name = String(body.name ?? '').trim();
+    const ids = String(body.productIds ?? '')
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d+$/.test(s));
+    if (!name || ids.length === 0) {
+      res.status(400).json({ error: 'A name and at least one numeric product id are required.' });
+      return;
+    }
+    const row = app.outfitPresets.save({ name: name.slice(0, 60), productIds: ids, isDefault: Boolean(body.isDefault) });
+    res.status(201).json({ preset: row, applied: false, note: 'Saved only. IMVU has no outfit-changing API.' });
+  });
+
+  server.post('/api/outfits/:id/default', (req, res) => {
+    app.outfitPresets.setDefault(Number(req.params.id));
+    res.json({ ok: true });
+  });
+
+  server.delete('/api/outfits/:id', (req, res) => {
+    app.outfitPresets.remove(Number(req.params.id));
+    res.json({ ok: true });
+  });
+
   server.post(
     '/api/imvu/radio/refresh',
     wrap(async (_req, res) => {
@@ -263,6 +355,46 @@ export function createHttpServer(app: AssistantApp): http.Server {
   server.get('/api/music', (_req, res) => {
     res.json(app.music.status());
   });
+
+  server.post(
+    '/api/music/stream/validate',
+    wrap(async (req, res) => {
+      const url = String((req.body as { url?: string }).url ?? '').trim();
+      if (!url) {
+        res.status(400).json({ error: 'A stream URL is required.' });
+        return;
+      }
+      try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        const response = await fetch(url, { method: 'GET', signal: controller.signal, headers: { Range: 'bytes=0-0' } });
+        clearTimeout(timeout);
+        const contentType = response.headers.get('content-type') || '';
+        const ok = response.ok || response.status === 206;
+        res.json({
+          url,
+          reachable: ok,
+          status: response.status,
+          contentType,
+          mp3Compatible: /audio\/mpeg|audio\/mp3/i.test(contentType),
+          note: ok
+            ? contentType
+              ? `Stream responded with ${response.status} (${contentType}).`
+              : 'Stream responded, but no content-type was reported.'
+            : `Stream returned HTTP ${response.status}.`,
+        });
+      } catch (error) {
+        res.status(200).json({
+          url,
+          reachable: false,
+          status: 0,
+          contentType: '',
+          mp3Compatible: false,
+          note: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }),
+  );
 
   server.get('/api/music/queue', (_req, res) => {
     res.json({ queue: app.music.player.pendingQueue(), maxQueue: app.music.player.maxQueue });

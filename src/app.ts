@@ -7,7 +7,7 @@ import { registerCommands } from './imvu/commands.js';
 import { AiAssistant } from './ai/assistant.js';
 import { WelcomeService } from './welcome/service.js';
 import { MusicService } from './music/service.js';
-import { VisitorsRepo, WelcomeRepo, MusicRepo, PositionsRepo, LogsRepo } from './db/repositories.js';
+import { VisitorsRepo, WelcomeRepo, MusicRepo, PositionsRepo, OutfitPresetsRepo, LogsRepo } from './db/repositories.js';
 
 export class AssistantApp extends EventEmitter {
   readonly imvu = new ImvuConnection();
@@ -18,6 +18,7 @@ export class AssistantApp extends EventEmitter {
   readonly welcomeRepo = new WelcomeRepo();
   readonly musicRepo = new MusicRepo();
   readonly positions = new PositionsRepo();
+  readonly outfitPresets = new OutfitPresetsRepo();
   readonly logs = new LogsRepo();
   readonly startedAt = Date.now();
   private wired = false;

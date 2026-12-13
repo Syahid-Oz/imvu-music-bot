@@ -6,6 +6,8 @@ const state = {
   scopes: [],
   visitors: [],
   positions: [],
+  outfit: null,
+  outfitPresets: [],
   commands: [],
   playlists: [],
   welcome: null,
@@ -18,6 +20,7 @@ const PAGES = [
   { id: 'overview', label: 'Overview', icon: 'i-overview', sub: 'Live health of your room assistant', render: renderOverview },
   { id: 'connection', label: 'IMVU Connection', icon: 'i-plug', sub: 'Account, room and reconnect controls', render: renderConnection },
   { id: 'avatar', label: 'Avatar Management', icon: 'i-avatar', sub: 'How the bot appears in the room', render: renderAvatar },
+  { id: 'outfit', label: 'Outfit Manager', icon: 'i-avatar', sub: 'Current look and saved outfit presets', render: renderOutfit, enter: loadOutfit },
   { id: 'position', label: 'Position Manager', icon: 'i-move', sub: 'Saved presets and IMVU capability limits', render: renderPosition, enter: loadPositions },
   { id: 'welcome', label: 'Welcome System', icon: 'i-hand', sub: 'Greetings for visitors', render: renderWelcome, enter: loadWelcome },
   { id: 'ai', label: 'AI Assistant', icon: 'i-ai', sub: 'Provider, personality and behaviour', render: renderAi },
@@ -107,6 +110,18 @@ function relTime(iso) {
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
   return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function tagClassForCapability(status) {
+  const map = {
+    supported_api: 'tag green',
+    supported_room_client: 'tag blue',
+    supported_external: 'tag blue',
+    readonly: 'tag gray',
+    experimental: 'tag amber',
+    unsupported: 'tag red',
+  };
+  return map[status] || 'tag gray';
 }
 
 function statePill(stateValue) {
@@ -456,25 +471,69 @@ function renderConnection(S) {
       ),
     ),
     card(
+      'Presence diagnostic',
+      'Separate states, not a single online flag',
+      h(
+        'div',
+        { class: 'kv' },
+        kvRow('Authenticated', imvu.presence?.authenticated ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag red' }, 'No')),
+        kvRow('Client connected', imvu.presence?.clientConnected ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag red' }, 'No')),
+        kvRow('Room joined', imvu.presence?.roomJoined ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag gray' }, 'No')),
+        kvRow('Bot in participant list', imvu.presence?.inRoom ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag amber' }, 'Not confirmed')),
+        kvRow('Account identity', imvu.account ? `${imvu.account.displayName} (@${imvu.account.username})` : '—'),
+        kvRow('Bot user id', imvu.presence?.botUserId || '—'),
+        kvRow('Participants visible', String(imvu.presence?.participantCount ?? imvu.participantsOnline)),
+        kvRow('Last event', imvu.lastEventAt ? relTime(imvu.lastEventAt) : '—'),
+      ),
+      h(
+        'div',
+        { class: 'btn-row', style: 'margin-top:14px' },
+        h(
+          'button',
+          {
+            class: 'btn',
+            onclick: async () => {
+              try {
+                const result = await api('/api/imvu/presence');
+                toast(result.check?.present ? 'Bot presence confirmed' : (result.check?.reason || 'Presence not confirmed'));
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          'Check presence',
+        ),
+        h(
+          'button',
+          {
+            class: 'btn',
+            onclick: async () => {
+              try {
+                await api('/api/imvu/account/refresh', { method: 'POST' });
+                toast('Account information refreshed');
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          'Refresh account',
+        ),
+      ),
+    ),
+    card(
       'What the IMVU API supports',
       'Investigated against @imvu/client 0.3 and IMVU’s published scripting docs',
-      ...[
-        ['Chat presence', caps.chatPresence.supported, caps.chatPresence.detail],
-        ['Avatar rendering', caps.avatar.supported, caps.avatar.detail],
-        ['Avatar position', caps.position.supported, caps.position.detail],
-        ['Outfit changes', caps.outfit.supported, caps.outfit.detail],
-        ['Room radio', caps.radio.supported, caps.radio.detail],
-      ].map(([label, supported, detail]) =>
+      Object.entries(caps).map(([key, cap]) =>
         h(
           'div',
           { class: 'cap' },
           h(
             'div',
             { class: 'cap-head' },
-            supported ? h('span', { class: 'tag green' }, 'Supported') : h('span', { class: 'tag amber' }, 'Not supported'),
-            h('span', {}, label),
+            h('span', { class: tagClassForCapability(cap.status) }, cap.label),
+            h('span', {}, key.replace(/([A-Z])/g, ' $1').replace(/^./, (s) => s.toUpperCase())),
           ),
-          h('p', {}, detail),
+          h('p', {}, cap.detail),
         ),
       ),
     ),
@@ -527,20 +586,14 @@ function renderAvatar(S) {
         ),
       ),
       card(
-        'What you can change',
-        'From the IMVU client, not this dashboard',
+        'Capability status',
+        'Actual implementation status detected from the backend',
         h(
           'div',
           { class: 'list' },
-          h('div', { class: 'list-row' }, h('span', { class: 'grow' }, 'Outfit and products'), h('span', { class: 'tag amber' }, 'IMVU client only')),
-          h('div', { class: 'list-row' }, h('span', { class: 'grow' }, 'Avatar pose / seated state'), h('span', { class: 'tag amber' }, 'Room client')),
-          h('div', { class: 'list-row' }, h('span', { class: 'grow' }, 'Display name shown in chat'), h('span', { class: 'tag green' }, 'From account')),
-          h('div', { class: 'list-row' }, h('span', { class: 'grow' }, 'Position presets'), h('span', { class: 'tag gray' }, 'Saved as reference')),
-        ),
-        h(
-          'p',
-          { class: 'muted', style: 'margin-top:14px' },
-          'The API can read the account’s look URL and outfit product ids, but no write endpoint exists for changing worn products. Changing them in the IMVU client is the supported path.',
+          ...Object.entries(S.imvu.capabilities).map(([key, cap]) =>
+            h('div', { class: 'list-row' }, h('span', { class: 'grow' }, key.replace(/([A-Z])/g, ' $1').replace(/^./, (s) => s.toUpperCase())), h('span', { class: tagClassForCapability(cap.status) }, cap.label)),
+          ),
         ),
       ),
     ),
@@ -556,6 +609,134 @@ function renderAvatar(S) {
         kvRow('Bot claims physical 3D presence', 'No — never reported'),
         kvRow('Avatar stays visible', 'Depends on the IMVU client; the bot keeps the chat session alive'),
       ),
+    ),
+  );
+}
+
+async function loadOutfit() {
+  try {
+    const outfit = await api('/api/imvu/outfit');
+    state.outfit = outfit.outfit;
+    const presets = await api('/api/outfits');
+    state.outfitPresets = presets.presets || [];
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+function renderOutfit(S) {
+  if (!S) return notReady();
+  const outfit = state.outfit;
+  const presets = state.outfitPresets || [];
+  const productIds = outfit?.productIds || [];
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'banner' },
+      h('b', {}, 'Outfit changes are read-only. '),
+      'The bot can read the account look and product ids, but IMVU has no API to change worn products. Change the outfit in the IMVU client.',
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Current outfit',
+        'Read from the IMVU account',
+        h(
+          'div',
+          { class: 'kv' },
+          kvRow('Account', outfit?.account ? `${outfit.account.displayName} (@${outfit.account.username})` : '—'),
+          kvRow('Look URL', outfit?.lookUrl ? h('a', { href: outfit.lookUrl, target: '_blank', rel: 'noreferrer' }, 'Open look') : '—'),
+          kvRow('Product IDs', productIds.length ? productIds.join(', ') : '—'),
+          kvRow('Applied status', h('span', { class: 'tag amber' }, 'Read-only — cannot be changed here')),
+        ),
+        productIds.length
+          ? h(
+              'div',
+              { class: 'list', style: 'margin-top:14px' },
+              productIds.map((id) =>
+                h(
+                  'div',
+                  { class: 'list-row' },
+                  h('span', { class: 'grow mono' }, id),
+                  h(
+                    'button',
+                    {
+                      class: 'btn small',
+                      onclick: async () => {
+                        try {
+                          const result = await api(`/api/imvu/product/${id}`);
+                          toast(result.product ? `${result.product.name} by ${result.product.creatorName}` : 'Product not found');
+                        } catch (error) {
+                          toast(error.message, 'err');
+                        }
+                      },
+                    },
+                    'Lookup',
+                  ),
+                ),
+              ),
+            )
+          : h('p', { class: 'muted', style: 'margin-top:14px' }, 'No product ids were returned for the current look.'),
+      ),
+      card(
+        'Save an outfit preset',
+        'Stores product ids for reference only',
+        h(
+          'form',
+          {
+            class: 'grid',
+            onsubmit: async (event) => {
+              event.preventDefault();
+              const form = event.target;
+              try {
+                await api('/api/outfits', { method: 'POST', body: { name: form.elements.name.value, productIds: form.elements.productIds.value, isDefault: form.elements.isDefault.checked } });
+                toast('Outfit preset saved (not applied)');
+                form.reset();
+                await loadOutfit();
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          h('label', { class: 'span2' }, 'Preset name', h('input', { name: 'name', required: true, placeholder: 'Stage look' })),
+          h('label', { class: 'span2' }, 'Product ids (comma or space separated)', h('input', { name: 'productIds', required: true, placeholder: '12345 67890' })),
+          h('label', { class: 'span2 check' }, h('input', { name: 'isDefault', type: 'checkbox' }), 'Make default'),
+          h('div', { class: 'span2' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save outfit')),
+        ),
+      ),
+    ),
+    card(
+      'Saved outfit presets',
+      `${presets.length} preset${presets.length === 1 ? '' : 's'}`,
+      presets.length
+        ? h(
+            'table',
+            { class: 'table' },
+            h('thead', {}, h('tr', {}, ['Name', 'Product ids', 'Default', ''].map((t) => h('th', {}, t)))),
+            h(
+              'tbody',
+              {},
+              presets.map((p) =>
+                h(
+                  'tr',
+                  {},
+                  h('td', {}, p.name),
+                  h('td', { class: 'mono' }, p.product_ids),
+                  h('td', {}, p.is_default ? h('span', { class: 'tag green' }, 'Default') : h('span', { class: 'tag gray' }, '—')),
+                  h(
+                    'td',
+                    { class: 'actions' },
+                    h('button', { class: 'btn small danger', onclick: async () => { if (!confirm(`Delete preset “${p.name}”?`)) return; await api(`/api/outfits/${p.id}`, { method: 'DELETE' }); await loadOutfit(); } }, 'Delete'),
+                  ),
+                ),
+              ),
+            ),
+          )
+        : h('p', { class: 'muted' }, 'No outfit presets saved yet.'),
     ),
   );
 }
@@ -604,6 +785,7 @@ function renderPosition(S) {
                 z: Number(form.elements.z.value || 0),
                 rotation: Number(form.elements.rotation.value || 0),
                 seat: form.elements.seat.value === '' ? null : Number(form.elements.seat.value),
+                furnishingId: form.elements.furnishing.value === '' ? null : form.elements.furnishing.value.trim(),
                 isDefault: form.elements.isDefault.checked,
               };
               try {
@@ -622,6 +804,7 @@ function renderPosition(S) {
           h('label', {}, 'Position Z', h('input', { name: 'z', type: 'number', step: '0.01', value: '0' })),
           h('label', {}, 'Rotation (degrees)', h('input', { name: 'rotation', type: 'number', step: '1', value: '0' })),
           h('label', {}, 'Seat number (optional)', h('input', { name: 'seat', type: 'number', step: '1' })),
+          h('label', {}, 'Furnishing id (optional)', h('input', { name: 'furnishing', type: 'text' })),
           h('label', { class: 'span2 check' }, h('input', { name: 'isDefault', type: 'checkbox' }), 'Make this the default preset'),
           h('div', { class: 'span2 inline' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save position')),
         ),
@@ -646,7 +829,7 @@ function renderPosition(S) {
         ? h(
             'table',
             { class: 'table' },
-            h('thead', {}, h('tr', {}, ['Name', 'X', 'Y', 'Z', 'Rotation', 'Seat', 'Default', ''].map((t) => h('th', {}, t)))),
+            h('thead', {}, h('tr', {}, ['Name', 'X', 'Y', 'Z', 'Rotation', 'Seat', 'Furnishing', 'Default', ''].map((t) => h('th', {}, t)))),
             h(
               'tbody',
               {},
@@ -660,10 +843,30 @@ function renderPosition(S) {
                   h('td', { class: 'mono' }, String(p.z)),
                   h('td', { class: 'mono' }, `${p.rotation}°`),
                   h('td', {}, p.seat === null ? '—' : String(p.seat)),
+                  h('td', { class: 'mono' }, p.furnishing_id || '—'),
                   h('td', {}, p.is_default ? h('span', { class: 'tag green' }, 'Default') : h('span', { class: 'tag gray' }, '—')),
                   h(
                     'td',
                     { class: 'actions' },
+                    h(
+                      'button',
+                      {
+                        class: 'btn small',
+                        onclick: async () => {
+                          const name = prompt('New preset name', p.name);
+                          if (!name) return;
+                          try {
+                            await api(`/api/positions/${p.id}`, { method: 'PATCH', body: { name } });
+                            toast('Preset renamed');
+                            await loadPositions();
+                          } catch (error) {
+                            toast(error.message, 'err');
+                          }
+                        },
+                      },
+                      'Rename',
+                    ),
+                    ' ',
                     h(
                       'button',
                       {
@@ -903,6 +1106,8 @@ function renderAi(S) {
                 'ai.cooldownMs': Number(form.elements.cooldown.value),
                 'ai.rateLimit': Number(form.elements.rateLimit.value),
                 'ai.maxContext': Number(form.elements.maxContext.value),
+                'ai.language': form.elements.language.value,
+                'ai.personality': form.elements.personality.value,
                 'ai.systemPrompt': form.elements.systemPrompt.value,
               };
               if (form.elements.apiKey.value.trim()) settingsPatch['ai.apiKey'] = form.elements.apiKey.value.trim();
@@ -933,7 +1138,18 @@ function renderAi(S) {
           h('label', {}, 'Per-user cooldown (ms)', h('input', { name: 'cooldown', type: 'number', min: '0', step: '500', value: cfg.cooldownMs })),
           h('label', {}, 'Replies per minute', h('input', { name: 'rateLimit', type: 'number', min: '1', max: '30', value: cfg.rateLimit })),
           h('label', {}, 'Context lines', h('input', { name: 'maxContext', type: 'number', min: '0', max: '40', value: cfg.maxContext })),
-          h('label', { class: 'span2' }, 'System prompt', h('textarea', { name: 'systemPrompt', rows: '5' }, cfg.systemPrompt)),
+          h(
+            'label',
+            {},
+            'Reply language',
+            h(
+              'select',
+              { name: 'language' },
+              ['auto', 'en', 'ms'].map((code) => h('option', { value: code, selected: cfg.language === code }, code === 'auto' ? 'Auto (match visitor)' : code === 'ms' ? 'Bahasa Malaysia' : 'English')),
+            ),
+          ),
+          h('label', { class: 'span2' }, 'Personality', h('textarea', { name: 'personality', rows: '3' }, cfg.personality)),
+          h('label', { class: 'span2' }, 'System prompt (advanced instructions)', h('textarea', { name: 'systemPrompt', rows: '5' }, cfg.systemPrompt)),
           h('div', { class: 'span2 btn-row' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save AI settings')),
         ),
       ),

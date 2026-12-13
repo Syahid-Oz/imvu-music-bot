@@ -35,6 +35,17 @@ CREATE TABLE IF NOT EXISTS positions (
   z REAL NOT NULL DEFAULT 0,
   rotation REAL NOT NULL DEFAULT 0,
   seat INTEGER,
+  furnishing_id TEXT,
+  room_id TEXT,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS outfit_presets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  product_ids TEXT NOT NULL,
   is_default INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -178,6 +189,10 @@ export function getDb(): DB {
 
 function migrate(conn: DB): void {
   conn.exec(SCHEMA);
+  // Column migrations for databases created by older builds.
+  const columns = (conn.prepare("PRAGMA table_info(positions)").all() as Array<{ name: string }>).map((c) => c.name);
+  if (!columns.includes('furnishing_id')) conn.exec('ALTER TABLE positions ADD COLUMN furnishing_id TEXT');
+  if (!columns.includes('room_id')) conn.exec('ALTER TABLE positions ADD COLUMN room_id TEXT');
   const now = new Date().toISOString();
   const insertWelcome = conn.prepare(
     'INSERT INTO welcome_messages (language, template, enabled, created_at) VALUES (?, ?, 1, ?)',

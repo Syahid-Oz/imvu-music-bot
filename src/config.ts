@@ -96,6 +96,9 @@ export const config = {
     systemPrompt:
       process.env.AI_SYSTEM_PROMPT ||
       'You are a friendly, casual and welcoming virtual host in an IMVU room. Keep replies short (under 240 characters), natural and social. Never say you are an AI language model. Do not use markdown.',
+    personality:
+      process.env.AI_PERSONALITY ||
+      'Friendly, warm, casual and welcoming. Playful but respectful. Never robotic.',
   },
   music: {
     enabled: bool(process.env.MUSIC_ENABLED, true),

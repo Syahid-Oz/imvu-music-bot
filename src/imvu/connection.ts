@@ -24,6 +24,7 @@ export interface RoomParticipant {
   displayName: string;
   avatarUrl: string;
   seatNumber: number | null;
+  seatFurniId: number | null;
   joinedAt: string | null;
 }
 
@@ -43,13 +44,39 @@ export interface RadioInfo {
   lastError: string | null;
 }
 
-export interface CapabilityReport {
-  chatPresence: { supported: boolean; detail: string };
-  avatar: { supported: boolean; detail: string };
-  position: { supported: boolean; detail: string };
-  outfit: { supported: boolean; detail: string };
-  radio: { supported: boolean; detail: string };
+export type CapabilityStatus =
+  | 'supported_api'
+  | 'supported_room_client'
+  | 'supported_external'
+  | 'readonly'
+  | 'experimental'
+  | 'unsupported';
+
+export interface CapabilityEntry {
+  status: CapabilityStatus;
+  label: string;
+  detail: string;
 }
+
+export interface CapabilityReport {
+  chatPresence: CapabilityEntry;
+  avatar: CapabilityEntry;
+  position: CapabilityEntry;
+  outfit: CapabilityEntry;
+  displayName: CapabilityEntry;
+  radio: CapabilityEntry;
+  ai: CapabilityEntry;
+  musicBackend: CapabilityEntry;
+}
+
+export const CAPABILITY_LABELS: Record<CapabilityStatus, string> = {
+  supported_api: 'Supported through IMVU API',
+  supported_room_client: 'Supported through IMVU room client only',
+  supported_external: 'Supported through an external service',
+  readonly: 'Read-only through the current library',
+  experimental: 'Experimental and unverified',
+  unsupported: 'Not currently supported',
+};
 
 export interface IncomingMessage {
   userId: string;
@@ -99,6 +126,79 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
     return this.state === 'online' && Boolean(this.bot?.rooms.get(this.roomId));
   }
 
+  presence(): {
+    authenticated: boolean;
+    clientConnected: boolean;
+    roomJoined: boolean;
+    inRoom: boolean;
+    account: ImvuAccountInfo | null;
+    botUserId: string | null;
+    participantCount: number;
+    connectedAt: string | null;
+    lastEventAt: string | null;
+    state: ConnectionState;
+    lastError: string | null;
+  } {
+    const room = this.bot?.rooms.get(this.roomId);
+    const inRoom = Boolean(this.account?.userId) && this.participants().some((p) => p.userId === this.account?.userId);
+    return {
+      authenticated: Boolean(this.account),
+      clientConnected: Boolean(this.client && this.bot),
+      roomJoined: Boolean(room),
+      inRoom,
+      account: this.account,
+      botUserId: this.account?.userId ?? null,
+      participantCount: this.participants().length,
+      connectedAt: this.connectedAt,
+      lastEventAt: this.lastEventAt,
+      state: this.state,
+      lastError: this.lastError,
+    };
+  }
+
+  async refreshAccount(): Promise<ImvuAccountInfo | null> {
+    if (!this.client) return this.account;
+    try {
+      const user = this.client.account.user;
+      const previous = this.account;
+      this.account = {
+        userId: user.id,
+        username: user.username,
+        displayName: user.displayName || user.username,
+        avatarUrl: user.avatarImage,
+        avatarPortrait: user.avatarPortraitImage,
+      };
+      if (previous && (previous.displayName !== this.account.displayName || previous.username !== this.account.username)) {
+        logger.info('imvu', 'Account information changed', {
+          from: `${previous.displayName} (@${previous.username})`,
+          to: `${this.account.displayName} (@${this.account.username})`,
+        });
+      }
+      this.persistAccountReference();
+      return this.account;
+    } catch (error) {
+      logger.warn('imvu', 'Could not refresh account information', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return this.account;
+    }
+  }
+
+  async checkPresence(): Promise<{ present: boolean; reason: string; participant: RoomParticipant | null }> {
+    if (!this.isOnline()) {
+      return { present: false, reason: 'The bot is not online in a room.', participant: null };
+    }
+    const participant = this.participants().find((p) => p.userId === this.account?.userId) ?? null;
+    if (participant) {
+      return { present: true, reason: 'The bot account is present in the room participant list.', participant };
+    }
+    // The chat session can be alive even before the participant record is visible.
+    if (this.bot?.rooms.get(this.roomId)) {
+      return { present: true, reason: 'The room session is open; the participant record has not appeared yet.', participant: null };
+    }
+    return { present: false, reason: 'The bot is not listed among room participants.', participant: null };
+  }
+
   participants(): RoomParticipant[] {
     const room = this.bot?.rooms.get(this.roomId);
     if (!room) return [];
@@ -113,6 +213,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
       displayName: user?.displayName || user?.username || `User ${p.userId}`,
       avatarUrl: user?.avatarImage ?? '',
       seatNumber: Number.isFinite(p.seatNumber) ? p.seatNumber : null,
+      seatFurniId: Number.isFinite(p.seatFurniId) ? p.seatFurniId : null,
       joinedAt: p.created || null,
     };
   }
@@ -128,30 +229,53 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
   capabilities(): CapabilityReport {
     return {
       chatPresence: {
-        supported: true,
+        status: 'supported_api',
+        label: CAPABILITY_LABELS.supported_api,
         detail:
           'The bot logs in as its IMVU account and joins the room chat. Other visitors see the account join the room, and its chat lines appear as that account.',
       },
       avatar: {
-        supported: true,
+        status: 'supported_room_client',
+        label: CAPABILITY_LABELS.supported_room_client,
         detail:
           'Room presence is real, but the IMVU API does not let a third-party client render or control the 3D avatar body. The avatar you see is the account\'s own saved look, positioned by the IMVU room client, not by this bot.',
       },
       position: {
-        supported: false,
+        status: 'unsupported',
+        label: CAPABILITY_LABELS.unsupported,
         detail:
           'IMVU exposes no X/Y/Z or rotation control for avatars to third-party clients. Positions can be saved here as named presets, but they cannot be applied. Only IMVU room scripts (VIP Live Room alpha) can move a presenter to a seat node, and that feature is not available through this API.',
       },
       outfit: {
-        supported: false,
+        status: 'readonly',
+        label: CAPABILITY_LABELS.readonly,
         detail:
           'The bot can read the account\'s current look and outfit product ids, but the API has no endpoint to change which products the account wears. Change the outfit in the IMVU client.',
       },
+      displayName: {
+        status: 'readonly',
+        label: CAPABILITY_LABELS.readonly,
+        detail:
+          'The bot reads the account username and display name from the IMVU account. Changing the display name requires the IMVU client or account settings.',
+      },
       radio: {
-        supported: this.radioInfo.supported,
+        status: this.radioInfo.supported ? 'supported_api' : 'unsupported',
+        label: this.radioInfo.supported ? CAPABILITY_LABELS.supported_api : CAPABILITY_LABELS.unsupported,
         detail: this.radioInfo.supported
           ? 'The room radio (web_radio) is available. This bot can set the station URL and turn it On Air when the account owns or moderates the room.'
           : 'No room radio was found, or the account lacks owner/moderator rights. Music will only play inside this server until a radio is available.',
+      },
+      ai: {
+        status: 'supported_external',
+        label: CAPABILITY_LABELS.supported_external,
+        detail:
+          'AI replies are generated by an external provider (OpenAI-compatible or local Ollama) and posted as normal room chat. No IMVU AI API is used.',
+      },
+      musicBackend: {
+        status: 'supported_external',
+        label: CAPABILITY_LABELS.supported_external,
+        detail:
+          'Playback runs on this server (FFmpeg/yt-dlp) and is exposed through a public MP3 stream. IMVU visitors hear it only through the room radio.',
       },
     };
   }
@@ -428,6 +552,78 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
     return this.refreshRadio();
   }
 
+  async lookupProduct(productId: string): Promise<Record<string, unknown> | null> {
+    if (!this.client) throw new Error('IMVU client is not connected.');
+    try {
+      const product = await this.client.products.fetch(productId);
+      if (!product) return null;
+      return {
+        id: product.id,
+        name: product.name,
+        creatorId: product.creatorId,
+        creatorName: product.creatorName,
+        price: product.price,
+        discountPrice: product.discountPrice,
+        image: product.image,
+        page: product.page,
+        rating: product.rating,
+        isPurchasable: product.isPurchasable,
+        gender: product.gender,
+        categories: product.categories,
+        types: product.types,
+        tags: product.tags,
+      };
+    } catch (error) {
+      logger.warn('imvu', 'Product lookup failed', { productId, message: error instanceof Error ? error.message : String(error) });
+      return null;
+    }
+  }
+
+  async currentOutfit(): Promise<{ productIds: string[]; lookUrl: string; account: ImvuAccountInfo | null }> {
+    await this.refreshAccount();
+    let productIds: string[] = [];
+    let lookUrl = '';
+    if (this.client) {
+      try {
+        const avatar = await this.client.account.avatar();
+        productIds = this.participantProductIdsFromLookUrl(avatar.lookUrl);
+        lookUrl = avatar.lookUrl;
+      } catch (error) {
+        logger.warn('imvu', 'Could not read account avatar', { message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    // Fall back to the room participant record for the bot account.
+    if (productIds.length === 0 && this.account) {
+      const participant = this.participants().find((p) => p.userId === this.account?.userId);
+      if (participant) {
+        // participant product ids not stored in RoomParticipant; fetch from ChatParticipant if possible
+      }
+    }
+    return { productIds, lookUrl, account: this.account };
+  }
+
+  private participantProductIdsFromLookUrl(lookUrl: string): string[] {
+    const first = lookUrl.split(/[?#]/)[0];
+    const parts = (first ?? '').split('/').filter(Boolean);
+    const segment = parts.length ? (parts[parts.length - 1] as string) : '';
+    if (!segment || !lookUrl.includes('/look/')) return [];
+    return decodeURIComponent(segment).split(',').filter((id) => /^\d+$/.test(id));
+  }
+
+  validateFurnishing(furniId: string | number): { valid: boolean; reason: string; usedBy: string[] } {
+    const id = Number(furniId);
+    if (!Number.isFinite(id) || id <= 0) {
+      return { valid: false, reason: 'Furnishing id must be a positive number.', usedBy: [] };
+    }
+    const usedBy = this.participants()
+      .filter((p) => p.seatFurniId === id)
+      .map((p) => p.displayName || p.username || p.userId);
+    if (usedBy.length > 0) {
+      return { valid: true, reason: 'The furnishing is currently in use in this room.', usedBy };
+    }
+    return { valid: false, reason: 'No participant currently uses this furnishing id in the room.', usedBy: [] };
+  }
+
   async say(text: string): Promise<void> {
     if (!this.isOnline() || !this.bot) throw new Error('The bot is not connected to a room.');
     const room = this.bot.rooms.get(this.roomId);
@@ -535,6 +731,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
       },
       participants: this.participants(),
       participantsOnline: this.participants().length,
+      presence: this.presence(),
       connectedAt: this.connectedAt,
       reconnectAttempts: this.reconnectAttempts,
       lastEventAt: this.lastEventAt,

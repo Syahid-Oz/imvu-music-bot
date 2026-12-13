@@ -9,6 +9,17 @@ export interface PositionRow {
   z: number;
   rotation: number;
   seat: number | null;
+  furnishing_id: string | null;
+  room_id: string | null;
+  is_default: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OutfitPresetRow {
+  id: number;
+  name: string;
+  product_ids: string;
   is_default: number;
   created_at: string;
   updated_at: string;
@@ -79,16 +90,17 @@ export class PositionsRepo {
     return this.conn.prepare('SELECT * FROM positions WHERE is_default = 1 LIMIT 1').get() as PositionRow | undefined;
   }
 
-  save(input: { name: string; x: number; y: number; z: number; rotation: number; seat?: number | null; isDefault?: boolean }): PositionRow {
+  save(input: { name: string; x: number; y: number; z: number; rotation: number; seat?: number | null; furnishingId?: string | null; roomId?: string | null; isDefault?: boolean }): PositionRow {
     const now = nowIso();
     const tx = this.conn.transaction(() => {
       if (input.isDefault) this.conn.prepare('UPDATE positions SET is_default = 0').run();
       this.conn
         .prepare(
-          `INSERT INTO positions (name, x, y, z, rotation, seat, is_default, created_at, updated_at)
-           VALUES (@name, @x, @y, @z, @rotation, @seat, @isDefault, @now, @now)
+          `INSERT INTO positions (name, x, y, z, rotation, seat, furnishing_id, room_id, is_default, created_at, updated_at)
+           VALUES (@name, @x, @y, @z, @rotation, @seat, @furnishingId, @roomId, @isDefault, @now, @now)
            ON CONFLICT(name) DO UPDATE SET x=excluded.x, y=excluded.y, z=excluded.z, rotation=excluded.rotation,
-             seat=excluded.seat, is_default=excluded.is_default, updated_at=excluded.updated_at`,
+             seat=excluded.seat, furnishing_id=excluded.furnishing_id, room_id=excluded.room_id,
+             is_default=excluded.is_default, updated_at=excluded.updated_at`,
         )
         .run({
           name: input.name,
@@ -97,6 +109,8 @@ export class PositionsRepo {
           z: input.z,
           rotation: input.rotation,
           seat: input.seat ?? null,
+          furnishingId: input.furnishingId ?? null,
+          roomId: input.roomId ?? null,
           isDefault: input.isDefault ? 1 : 0,
           now,
         });
@@ -115,6 +129,66 @@ export class PositionsRepo {
 
   remove(id: number): void {
     this.conn.prepare('DELETE FROM positions WHERE id = ?').run(id);
+  }
+
+  rename(id: number, name: string): PositionRow | undefined {
+    const existing = this.get(id);
+    if (!existing) return undefined;
+    this.conn.prepare('UPDATE positions SET name = ?, updated_at = ? WHERE id = ?').run(name.trim().slice(0, 60), nowIso(), id);
+    return this.get(id);
+  }
+
+  listByRoom(roomId: string): PositionRow[] {
+    return this.conn.prepare('SELECT * FROM positions WHERE room_id IS NULL OR room_id = ? ORDER BY is_default DESC, name ASC').all(roomId) as PositionRow[];
+  }
+}
+
+export class OutfitPresetsRepo {
+  constructor(private readonly conn: DB = getDb()) {}
+
+  list(): OutfitPresetRow[] {
+    return this.conn.prepare('SELECT * FROM outfit_presets ORDER BY is_default DESC, name ASC').all() as OutfitPresetRow[];
+  }
+
+  get(id: number): OutfitPresetRow | undefined {
+    return this.conn.prepare('SELECT * FROM outfit_presets WHERE id = ?').get(id) as OutfitPresetRow | undefined;
+  }
+
+  getByName(name: string): OutfitPresetRow | undefined {
+    return this.conn.prepare('SELECT * FROM outfit_presets WHERE name = ?').get(name) as OutfitPresetRow | undefined;
+  }
+
+  save(input: { name: string; productIds: string[]; isDefault?: boolean }): OutfitPresetRow {
+    const now = nowIso();
+    const tx = this.conn.transaction(() => {
+      if (input.isDefault) this.conn.prepare('UPDATE outfit_presets SET is_default = 0').run();
+      this.conn
+        .prepare(
+          `INSERT INTO outfit_presets (name, product_ids, is_default, created_at, updated_at)
+           VALUES (@name, @productIds, @isDefault, @now, @now)
+           ON CONFLICT(name) DO UPDATE SET product_ids=excluded.product_ids, is_default=excluded.is_default, updated_at=excluded.updated_at`,
+        )
+        .run({
+          name: input.name.trim().slice(0, 60),
+          productIds: input.productIds.join(','),
+          isDefault: input.isDefault ? 1 : 0,
+          now,
+        });
+    });
+    tx();
+    return this.getByName(input.name.trim().slice(0, 60)) as OutfitPresetRow;
+  }
+
+  setDefault(id: number): void {
+    const tx = this.conn.transaction(() => {
+      this.conn.prepare('UPDATE outfit_presets SET is_default = 0').run();
+      this.conn.prepare('UPDATE outfit_presets SET is_default = 1, updated_at = ? WHERE id = ?').run(nowIso(), id);
+    });
+    tx();
+  }
+
+  remove(id: number): void {
+    this.conn.prepare('DELETE FROM outfit_presets WHERE id = ?').run(id);
   }
 }
 
