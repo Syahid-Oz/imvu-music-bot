@@ -55,6 +55,17 @@ Polling every 3 s still works if WebSocket fails.
 **"Bot was booted from the room"**
 A moderator removed the account. The bot stays out. Ask for re-entry and press Reconnect.
 
+**Manual Leave Room does not reconnect**
+This is expected. Press **Reconnect** or **Join room** to enter a room again.
+
+**Participant presence shows "Not yet confirmed"**
+The room session can be open before the bot account appears in the participant list.
+Wait for the participant record, then press **Check presence**.
+
+**Radio status shows read-only**
+The bot account is not an owner or moderator of the room. It can read radio status,
+but it cannot change the station.
+
 ## Welcome system
 
 **No greetings**

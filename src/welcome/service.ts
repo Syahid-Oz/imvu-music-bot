@@ -62,7 +62,7 @@ export class WelcomeService {
       }
       if (!text) text = this.pickTemplate(name, returning);
 
-      await this.imvu.sendWelcome(text);
+      await this.imvu.say(text);
       this.visitors.markGreeted(participant.userId);
       this.recentlyGreeted.set(participant.userId, Date.now());
       this.stats.greetingsSent += 1;

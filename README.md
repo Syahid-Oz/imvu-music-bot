@@ -24,28 +24,33 @@ movement. In short:
 | Changing worn outfit / products | **Not supported** | The API can read the look, not write it |
 | Rendering or steering the 3D avatar body | **Not supported** | The IMVU client renders avatars, not bots |
 
-The bot never reports that it moved the avatar, and never claims audio is audible in
-IMVU unless the room radio is actually playing this server's stream URL.
+The bot never reports that it moved the avatar. Music status reports separate radio,
+stream and listener states; it does not claim that a visitor can hear audio, because
+IMVU cannot prove that.
 
 ---
 
 ## Features
 
 - **IMVU connection** — cookie session reuse, automatic login, paced room join,
-  keepalives, automatic rejoin, watchdog reconnect with backoff, boot detection.
+  keepalives, automatic rejoin, watchdog reconnect with backoff, boot detection,
+  manual room leave that does not reconnect automatically.
 - **Welcome system** — templates per language, random choice, visitor names, returning
   visitor detection, greeting cooldown, optional AI-written greetings, enable/disable.
 - **AI chat** — OpenAI-compatible and Ollama providers, configurable model, system
   prompt, temperature, context window, chattiness, per-user cooldown, per-minute rate
-  limit, duplicate suppression, ignore rules so it does not answer every line.
+  limit, duplicate suppression, ignore rules so it does not answer every line. Private
+  and group IMs get the same AI with per-visitor memory stored in SQLite.
 - **Music engine** — yt-dlp + FFmpeg pipeline, MP3 broadcast, queue, pause/resume,
   skip, previous, volume, shuffle, repeat, progress, playlists, restart recovery.
 - **IMVU room radio integration** — pushes the bot's public MP3 stream to the room's
   `web_radio` and turns it On Air. Separate "local mode" for engine-only playback.
-- **Dashboard** — 11 pages, dark UI, live status over WebSocket, session auth, CSRF,
-  login throttling, structured logs.
-- **Commands** — `!help`, `!play`, `!skip`, `!volume`, `!setposition` and more, with
-  room-role permissions you can change in the dashboard.
+- **Dashboard** — 16 pages, dark UI, live status over WebSocket, session auth, CSRF,
+  login throttling, structured logs, visitor profiles, IM inbox, AI memory editor and
+  system diagnostics.
+- **Commands** — `!help`, `!play`, `!skip`, `!volume`, `!here`, `!userinfo`, `!radio`
+  and more, in room chat and private IMs, with room-role permissions you can change in
+  the dashboard.
 - **Reliability** — SQLite WAL, encrypted AI key, persistent playback state, graceful
   shutdown, Docker healthcheck, JSON logs in the console plus a searchable DB log.
 
@@ -147,8 +152,9 @@ This project does exactly that:
 2. `Mp3StreamServer` serves it at `/stream/<MUSIC_STREAM_TOKEN>.mp3` on port `3001`.
 3. The bot calls `room.radio().setStation(url)` and `radio.start()` (needs owner or
    moderator rights on the bot account).
-4. The dashboard shows `Audible in IMVU: yes` only when the radio reports our URL as
-   playing.
+4. The dashboard reports radio configured, radio playing, stream health and listener
+   connection separately. It never claims confirmed audibility, because a connected
+   stream cannot prove that a visitor has unmuted IMVU audio.
 
 ### Put the stream behind HTTPS
 
@@ -253,6 +259,10 @@ The AI API key is stored **AES-256-GCM encrypted** in SQLite, derived from
 | Music Player | Now playing, progress, controls, volume, stream URLs, radio push |
 | Music Queue | Upcoming tracks, playlists |
 | Room Settings | Identity, room, command permissions per role |
+| Visitor Management | Profiles, current presence, first/last visit and event history |
+| Inbox & Conversations | Private/group IM threads, read history, send a reply |
+| AI Memory | Per-visitor memory entries, forget one visitor or clear all |
+| System Diagnostics | Health checks, runtime, SQLite, capability report and last errors |
 | Logs | Filter by level and scope, auto-refresh |
 | Configuration | Runtime info, security state, password hash generator, maintenance |
 
@@ -281,6 +291,8 @@ Default prefix `!`. Roles: `everyone < moderator < owner < admin`. Change them o
 | `!about` | everyone | About the bot |
 | `!status` | everyone | Connection, AI and music summary |
 | `!welcome` | everyone | Welcome system status |
+| `!here` | everyone | Who is in the room |
+| `!userinfo <name>` | everyone | Seat, user id and join time for a visitor |
 | `!queue` | everyone | First queued tracks |
 | `!nowplaying` | everyone | Current track and position |
 | `!play <song\|url>` | moderator | Resolve and queue |
@@ -289,12 +301,17 @@ Default prefix `!`. Roles: `everyone < moderator < owner < admin`. Change them o
 | `!volume <0-200>` | moderator | Change volume |
 | `!shuffle` / `!repeat` | moderator | Queue shuffle / repeat cycle |
 | `!ai on\|off` | owner | Toggle AI chat |
+| `!radio [status\|on\|off]` | owner | Read or control the IMVU room radio |
 | `!position` | owner | Show saved presets + API limitation |
 | `!setposition <x> <y> <z> <rot> [name]` | owner | Save a preset; never moves the avatar |
 | `!resetposition` | owner | Explains that IMVU has no position reset |
 
 `owner` means the room owner **and** bot admins (`IMVU_OWNER_ID` plus the bot account).
-Regular visitors only get `everyone` commands unless you change the permissions.
+Regular visitors only get `everyone` commands unless you change the permissions. The
+same commands answer private and group IMs. IMVU sends no room roles in an IM, so a
+one-to-one IM lets any visitor use commands that need `everyone` or `moderator` (for
+example `!play` and `!skip`). Owner and admin commands stay protected there. Group IMs
+and room chat use the normal role hierarchy.
 
 ---
 
@@ -343,9 +360,10 @@ environment defaults.
 
 SQLite file at `DATA_DIR/assistant.db` (WAL mode). Tables:
 
-`settings`, `imvu_accounts`, `positions`, `welcome_messages`, `visitors`, `playlists`,
-`playlist_items`, `queue_items`, `playback_state`, `command_permissions`, `logs`,
-`sessions`, `ai_messages`.
+`settings`, `imvu_accounts`, `positions`, `outfit_presets`, `welcome_messages`,
+`visitors`, `visitor_events`, `playlists`, `playlist_items`, `queue_items`,
+`playback_state`, `command_permissions`, `logs`, `sessions`, `ai_messages`,
+`ai_memories`, `im_messages`.
 
 - Credentials are **not** stored in the database: IMVU username/password come from the
   environment only. `imvu_accounts` stores account references and the room.

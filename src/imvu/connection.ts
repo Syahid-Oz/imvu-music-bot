@@ -1,11 +1,13 @@
 import { EventEmitter } from 'node:events';
 import { Client, type ChatParticipant, type RoomRadio, type Room } from '@imvu/client';
 import { Bot, type BotMessage, type Role } from '@imvu/bot';
+import type { DocumentWatch } from '@imvu/client';
 import { REST } from '@imvu/rest';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
 import { settings } from '../settings.js';
 import { getDb, nowIso } from '../db/index.js';
+import { ImRepo, VisitorsRepo } from '../db/repositories.js';
 
 export type ConnectionState =
   | 'disabled'
@@ -42,6 +44,13 @@ export interface RadioInfo {
   stationUrl: string;
   stationName: string;
   lastError: string | null;
+}
+
+export interface RadioPermissionInfo {
+  role: Role | null;
+  canRead: boolean;
+  canControl: boolean;
+  reason: string | null;
 }
 
 export type CapabilityStatus =
@@ -85,6 +94,8 @@ export interface IncomingMessage {
   text: string;
   whisper: boolean;
   isCommand: boolean;
+  sourceType: 'room' | 'conversation';
+  conversationId: string | null;
   receivedAt: Date;
   reply: (text: string) => Promise<void>;
 }
@@ -110,6 +121,8 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
   roomName = '';
   roomInfo: { name: string; owner: string; occupancy: number; capacity: number; type: string } | null = null;
   radioInfo: RadioInfo = { supported: false, playing: false, stationUrl: '', stationName: '', lastError: null };
+  radioPermission: RadioPermissionInfo = { role: null, canRead: false, canControl: false, reason: 'Not connected to a room.' };
+  manualDeparture = false;
   connectedAt: string | null = null;
   reconnectAttempts = 0;
   lastEventAt: string | null = null;
@@ -119,8 +132,12 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
   private radio: RoomRadio | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private watchdog: NodeJS.Timeout | null = null;
-  private starting = false;
+  private connecting = false;
+  private joining = false;
   private stopping = false;
+  private booted = false;
+  private radioWatch: DocumentWatch<RoomRadio> | null = null;
+  private radioPollTimer: NodeJS.Timeout | null = null;
 
   isOnline(): boolean {
     return this.state === 'online' && Boolean(this.bot?.rooms.get(this.roomId));
@@ -131,6 +148,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
     clientConnected: boolean;
     roomJoined: boolean;
     inRoom: boolean;
+    manualDeparture: boolean;
     account: ImvuAccountInfo | null;
     botUserId: string | null;
     participantCount: number;
@@ -146,6 +164,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
       clientConnected: Boolean(this.client && this.bot),
       roomJoined: Boolean(room),
       inRoom,
+      manualDeparture: this.manualDeparture,
       account: this.account,
       botUserId: this.account?.userId ?? null,
       participantCount: this.participants().length,
@@ -192,9 +211,8 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
     if (participant) {
       return { present: true, reason: 'The bot account is present in the room participant list.', participant };
     }
-    // The chat session can be alive even before the participant record is visible.
     if (this.bot?.rooms.get(this.roomId)) {
-      return { present: true, reason: 'The room session is open; the participant record has not appeared yet.', participant: null };
+      return { present: false, reason: 'The room session is open, but the bot account is not listed among room participants.', participant: null };
     }
     return { present: false, reason: 'The bot is not listed among room participants.', participant: null };
   }
@@ -262,8 +280,8 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
         status: this.radioInfo.supported ? 'supported_api' : 'unsupported',
         label: this.radioInfo.supported ? CAPABILITY_LABELS.supported_api : CAPABILITY_LABELS.unsupported,
         detail: this.radioInfo.supported
-          ? 'The room radio (web_radio) is available. This bot can set the station URL and turn it On Air when the account owns or moderates the room.'
-          : 'No room radio was found, or the account lacks owner/moderator rights. Music will only play inside this server until a radio is available.',
+          ? `The room radio (web_radio) is available. Reading it needs no rights; changing it needs owner or moderator rights. Current bot role: ${this.radioPermission.role ?? 'unknown'}${this.radioPermission.canControl ? '' : ' (read-only)'}.`
+          : 'No room radio was found. Music will only play inside this server until a radio is available.',
       },
       ai: {
         status: 'supported_external',
@@ -281,25 +299,24 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
   }
 
   async start(): Promise<void> {
-    if (this.starting) return;
-    this.starting = true;
+    if (this.connecting) return;
     this.stopping = false;
-    try {
-      if (!settings.imvuEnabled()) {
-        this.setState('disabled', 'IMVU is disabled in settings.');
-        return;
-      }
-      if (!config.imvu.username || !config.imvu.password) {
-        this.setState('unconfigured', 'Set IMVU_USERNAME and IMVU_PASSWORD in the environment.');
-        return;
-      }
-      await this.connect();
-    } finally {
-      this.starting = false;
+    this.manualDeparture = false;
+    this.booted = false;
+    if (!settings.imvuEnabled()) {
+      this.setState('disabled', 'IMVU is disabled in settings.');
+      return;
     }
+    if (!config.imvu.username || !config.imvu.password) {
+      this.setState('unconfigured', 'Set IMVU_USERNAME and IMVU_PASSWORD in the environment.');
+      return;
+    }
+    await this.connect();
   }
 
   private async connect(): Promise<void> {
+    if (this.connecting) return;
+    this.connecting = true;
     this.clearReconnect();
     this.roomId = settings.roomId();
     this.roomName = settings.roomName();
@@ -329,8 +346,8 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
         prefix: settings.prefix(),
         admins,
         help: false,
-        ims: false,
-        rejoin: { afterBoot: false, delays: RECONNECT_DELAYS },
+        ims: true,
+        rejoin: false,
         rateLimit: { messages: 4, perMs: 5_000 },
         globalRateLimit: { messages: 20, perMs: 10_000 },
       });
@@ -365,6 +382,8 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
       this.setState('error', err.message);
       this.emit('error', err);
       this.scheduleReconnect();
+    } finally {
+      this.connecting = false;
     }
   }
 
@@ -372,13 +391,16 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
     bot.on('participantJoin', (participant) => {
       this.lastEventAt = new Date().toISOString();
       const p = this.toParticipant(participant);
+      this.recordVisitorEvent(p.userId, 'join', p.displayName || p.username);
       this.emit('join', p);
       this.emit('participants', this.participants());
     });
 
     bot.on('participantLeave', (event) => {
       this.lastEventAt = new Date().toISOString();
-      this.emit('leave', this.toParticipant(event.participant));
+      const p = this.toParticipant(event.participant);
+      this.recordVisitorEvent(p.userId, 'leave', p.displayName || p.username);
+      this.emit('leave', p);
       this.emit('participants', this.participants());
     });
 
@@ -388,22 +410,22 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
       this.emit('participants', this.participants());
     });
 
-    bot.on('roomRejoin', (room) => {
-      logger.info('imvu', 'Room rejoined', { roomId: room.id });
-      this.setState('online');
-      this.emit('participants', this.participants());
-    });
-
     bot.on('roomLeave', (room, reason) => {
       logger.warn('imvu', 'Room left', { roomId: room.id, reason });
-      if (this.stopping) return;
-      this.setState('reconnecting', `Room session ended (${reason}). Reconnecting…`);
+      void this.closeRadioWatch();
+      if (this.stopping || this.manualDeparture || this.booted) {
+        this.emit('participants', []);
+        return;
+      }
+      this.lastError = `Room session ended (${reason}).`;
       this.scheduleReconnect();
       this.emit('participants', []);
     });
 
     bot.on('booted', (room, by) => {
       logger.warn('imvu', 'Booted from room', { roomId: room.id, by });
+      this.booted = true;
+      void this.closeRadioWatch();
       this.lastError = `Bot was booted from the room by ${by}. It will not rejoin automatically.`;
       this.setState('error', this.lastError);
     });
@@ -412,8 +434,11 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
       this.lastEventAt = new Date().toISOString();
       const author = message.author;
       if (this.account && author.id === this.account.userId) return;
-      // A command is any line that starts with the configured prefix.
-      const isCommand = !message.whisper && message.text.trimStart().startsWith(settings.prefix());
+      const sourceType = message.source.type === 'conversation' ? 'conversation' : 'room';
+      const conversationId = sourceType === 'conversation' ? message.source.id : null;
+      // A command is any line that starts with the configured prefix, in a room or an IM.
+      const isCommand = message.text.trimStart().startsWith(settings.prefix());
+      if (conversationId) this.recordDirectMessage(conversationId, author.id, author.displayName || author.username, 'in', message.text);
       this.emit('message', {
         userId: author.id,
         username: author.username,
@@ -421,6 +446,8 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
         text: message.text,
         whisper: message.whisper,
         isCommand,
+        sourceType,
+        conversationId,
         receivedAt: message.receivedAt,
         reply: (text: string) => message.reply(text),
       });
@@ -442,6 +469,43 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
       logger.error('imvu', 'Bot error', { message: error.message });
       this.lastError = error.message;
     });
+  }
+
+  /** Open IM conversations, for the dashboard inbox. */
+  conversationList(): Array<{ id: string; name: string; group: boolean }> {
+    if (!this.bot) return [];
+    return [...this.bot.conversations.values()].map((conversation) => ({
+      id: conversation.id,
+      name: conversation.name,
+      group: conversation.group,
+    }));
+  }
+
+  /** Reply inside an existing private or group IM conversation. */
+  async sendDirectMessage(conversationId: string, text: string): Promise<void> {
+    if (!this.bot || this.state !== 'online') throw new Error('The bot is not signed in to IMVU.');
+    const conversation = this.bot.conversations.get(conversationId);
+    if (!conversation) {
+      throw new Error('That conversation is not open. Wait for the visitor to send a new message first.');
+    }
+    await conversation.say(text);
+    this.recordDirectMessage(conversationId, this.account?.userId ?? 'bot', settings.botName(), 'out', text);
+  }
+
+  private recordDirectMessage(conversationId: string, userId: string, author: string, direction: 'in' | 'out', content: string): void {
+    try {
+      new ImRepo().add({ conversationId, userId, author, direction, content });
+    } catch (error) {
+      logger.warn('imvu', 'Could not store IM history', { message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  private recordVisitorEvent(userId: string, type: 'join' | 'leave' | 'greeted' | 'message', detail?: string): void {
+    try {
+      new VisitorsRepo().recordEvent(userId, type, detail);
+    } catch (error) {
+      logger.warn('imvu', 'Could not store visitor history', { message: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   /** Store account/room references only. Credentials stay in the environment. */
@@ -472,6 +536,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
   }
 
   private async loadRadio(room: Room): Promise<void> {
+    await this.closeRadioWatch();
     try {
       const radio = await room.radio();
       this.radio = radio;
@@ -483,6 +548,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
           stationName: '',
           lastError: 'This room has no media/radio experience.',
         };
+        this.radioPermission = { role: null, canRead: false, canControl: false, reason: 'This room has no radio experience.' };
       } else {
         this.radioInfo = {
           supported: true,
@@ -491,6 +557,16 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
           stationName: radio.stationName,
           lastError: null,
         };
+        await this.updateRadioPermission();
+        try {
+          this.radioWatch = await radio.watch();
+          this.radioWatch.on('invalidate', () => {
+            void this.refreshRadio();
+          });
+        } catch (error) {
+          logger.warn('imvu', 'Room radio watch unavailable; using polling', { message: error instanceof Error ? error.message : String(error) });
+          this.startRadioPolling();
+        }
       }
     } catch (error) {
       this.radioInfo = {
@@ -500,8 +576,52 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
         stationName: '',
         lastError: error instanceof Error ? error.message : String(error),
       };
+      this.radioPermission = { role: null, canRead: false, canControl: false, reason: this.radioInfo.lastError };
     }
     this.emit('radio', this.radioInfo);
+  }
+
+  private async updateRadioPermission(): Promise<void> {
+    const roomEntry = this.bot?.rooms.get(this.roomId);
+    if (!roomEntry || !this.account) {
+      this.radioPermission = { role: null, canRead: this.radioInfo.supported, canControl: false, reason: 'Bot is not in the room.' };
+      return;
+    }
+    try {
+      const role = await roomEntry.roleOf(this.account.userId);
+      const canControl = role === 'owner' || role === 'moderator' || role === 'admin';
+      this.radioPermission = {
+        role,
+        canRead: true,
+        canControl,
+        reason: canControl ? null : 'The bot account is not an owner or moderator of this room.',
+      };
+    } catch (error) {
+      this.radioPermission = { role: null, canRead: this.radioInfo.supported, canControl: false, reason: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  private startRadioPolling(): void {
+    if (this.radioPollTimer) clearInterval(this.radioPollTimer);
+    this.radioPollTimer = setInterval(() => {
+      if (this.stopping || this.manualDeparture) return;
+      void this.refreshRadio();
+    }, 15_000);
+  }
+
+  private async closeRadioWatch(): Promise<void> {
+    if (this.radioWatch) {
+      try {
+        this.radioWatch.close();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      this.radioWatch = null;
+    }
+    if (this.radioPollTimer) {
+      clearInterval(this.radioPollTimer);
+      this.radioPollTimer = null;
+    }
   }
 
   async refreshRadio(): Promise<RadioInfo> {
@@ -523,6 +643,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
     } catch (error) {
       this.radioInfo = { ...this.radioInfo, lastError: error instanceof Error ? error.message : String(error) };
     }
+    await this.updateRadioPermission();
     this.emit('radio', this.radioInfo);
     return this.radioInfo;
   }
@@ -530,6 +651,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
   /** Point the room radio at an externally reachable MP3 stream and turn it On Air. */
   async pushRadioStation(url: string, name = 'Room Assistant'): Promise<RadioInfo> {
     if (!this.isOnline()) throw new Error('The bot is not online in a room.');
+    if (!this.radioPermission.canControl) throw new Error(this.radioPermission.reason || 'The bot cannot change the room radio.');
     if (!this.radio) {
       const roomEntry = this.bot?.rooms.get(this.roomId);
       if (roomEntry) await this.loadRadio(roomEntry.room);
@@ -541,12 +663,14 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
   }
 
   async startRadio(): Promise<RadioInfo> {
+    if (!this.radioPermission.canControl) throw new Error(this.radioPermission.reason || 'The bot cannot change the room radio.');
     if (!this.radio) throw new Error('No room radio available.');
     await this.radio.start();
     return this.refreshRadio();
   }
 
   async stopRadio(): Promise<RadioInfo> {
+    if (!this.radioPermission.canControl) throw new Error(this.radioPermission.reason || 'The bot cannot change the room radio.');
     if (!this.radio) throw new Error('No room radio available.');
     await this.radio.stop();
     return this.refreshRadio();
@@ -592,13 +716,6 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
         logger.warn('imvu', 'Could not read account avatar', { message: error instanceof Error ? error.message : String(error) });
       }
     }
-    // Fall back to the room participant record for the bot account.
-    if (productIds.length === 0 && this.account) {
-      const participant = this.participants().find((p) => p.userId === this.account?.userId);
-      if (participant) {
-        // participant product ids not stored in RoomParticipant; fetch from ChatParticipant if possible
-      }
-    }
     return { productIds, lookUrl, account: this.account };
   }
 
@@ -631,32 +748,61 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
     await room.say(text);
   }
 
-  async sendWelcome(text: string): Promise<void> {
-    await this.say(text);
-  }
-
   async joinRoom(roomId: string): Promise<void> {
-    if (!this.bot) throw new Error('IMVU client is not connected.');
-    if (this.roomId) await this.leaveRoom();
-    this.roomId = roomId;
-    settings.update({ 'imvu.roomId': roomId });
-    const room = await this.bot.join(roomId);
-    this.roomName = room.name;
-    this.roomInfo = {
-      name: room.name,
-      owner: room.room.ownerUsername,
-      occupancy: room.room.occupancy,
-      capacity: room.room.capacity,
-      type: room.room.type,
-    };
-    await this.loadRadio(room.room);
-    this.emit('participants', this.participants());
+    if (this.joining) throw new Error('A room join is already in progress.');
+    this.joining = true;
+    try {
+      if (!this.bot) throw new Error('IMVU client is not connected.');
+      this.manualDeparture = false;
+      this.booted = false;
+      if (this.roomId && this.roomId !== roomId && this.bot.rooms.get(this.roomId)) {
+        await this.bot.leave(this.roomId);
+      }
+      this.roomId = roomId;
+      settings.update({ 'imvu.roomId': roomId });
+      const room = await this.bot.join(roomId);
+      this.roomName = room.name;
+      this.roomInfo = {
+        name: room.name,
+        owner: room.room.ownerUsername,
+        occupancy: room.room.occupancy,
+        capacity: room.room.capacity,
+        type: room.room.type,
+      };
+      await this.loadRadio(room.room);
+      this.emit('participants', this.participants());
+    } finally {
+      this.joining = false;
+    }
   }
 
   async leaveRoom(): Promise<void> {
-    if (!this.bot || !this.roomId) return;
-    await this.bot.leave(this.roomId);
+    if (this.manualDeparture) return;
+    this.manualDeparture = true;
+    this.clearReconnect();
+    await this.closeRadioWatch();
+    if (!this.bot || !this.roomId) {
+      this.emit('participants', []);
+      return;
+    }
+    try {
+      await this.bot.leave(this.roomId);
+    } catch (error) {
+      logger.warn('imvu', 'Error while leaving room', { message: error instanceof Error ? error.message : String(error) });
+    }
+    this.radio = null;
+    this.radioInfo = { supported: false, playing: false, stationUrl: '', stationName: '', lastError: null };
+    this.radioPermission = { role: null, canRead: false, canControl: false, reason: 'The bot is not in a room.' };
+    this.emit('radio', this.radioInfo);
     this.emit('participants', []);
+  }
+
+  async reconnect(): Promise<void> {
+    this.manualDeparture = false;
+    this.booted = false;
+    this.clearReconnect();
+    await this.stop();
+    await this.start();
   }
 
   /** Avatar position is not exposed by the IMVU API. Never reports success. */
@@ -669,7 +815,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
   private startWatchdog(): void {
     if (this.watchdog) clearInterval(this.watchdog);
     this.watchdog = setInterval(() => {
-      if (this.stopping) return;
+      if (this.stopping || this.manualDeparture || this.booted) return;
       if (settings.imvuAutoJoin() && this.roomId && this.state === 'online' && !this.bot?.rooms.get(this.roomId)) {
         logger.warn('imvu', 'Watchdog: bot is missing from the room, reconnecting');
         this.scheduleReconnect();
@@ -678,7 +824,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
   }
 
   private scheduleReconnect(): void {
-    if (this.stopping || this.reconnectTimer) return;
+    if (this.stopping || this.manualDeparture || this.booted || this.reconnectTimer) return;
     if (!settings.imvuEnabled()) return;
     const delay = RECONNECT_DELAYS[Math.min(this.reconnectAttempts, RECONNECT_DELAYS.length - 1)] as number;
     this.reconnectAttempts += 1;
@@ -700,6 +846,7 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
   async stop(): Promise<void> {
     this.stopping = true;
     this.clearReconnect();
+    await this.closeRadioWatch();
     if (this.watchdog) {
       clearInterval(this.watchdog);
       this.watchdog = null;
@@ -736,6 +883,9 @@ export class ImvuConnection extends EventEmitter<ConnectionEvents> {
       reconnectAttempts: this.reconnectAttempts,
       lastEventAt: this.lastEventAt,
       radio: this.radioInfo,
+      radioPermission: this.radioPermission,
+      conversations: this.conversationList(),
+      manualDeparture: this.manualDeparture,
       capabilities: this.capabilities(),
       credentialsConfigured: Boolean(config.imvu.username && config.imvu.password),
       cookieSessionPath: config.imvu.cookiePath,

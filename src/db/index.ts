@@ -141,6 +141,35 @@ CREATE TABLE IF NOT EXISTS ai_messages (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_messages_created ON ai_messages (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  username TEXT,
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_memories_user ON ai_memories (user_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS im_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  author TEXT NOT NULL,
+  direction TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_im_messages_thread ON im_messages (conversation_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS visitor_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  type TEXT NOT NULL,
+  detail TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_visitor_events_user ON visitor_events (user_id, id DESC);
 `;
 
 const DEFAULT_WELCOME_MESSAGES: Array<{ language: string; template: string }> = [

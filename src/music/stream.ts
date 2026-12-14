@@ -2,10 +2,13 @@ import http from 'node:http';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
 
+const MAX_BUFFERED_BYTES = 1024 * 1024;
+
 interface Listener {
   res: http.ServerResponse;
   startedAt: number;
   bytes: number;
+  cleaned: boolean;
 }
 
 /**
@@ -20,6 +23,7 @@ export class Mp3StreamServer {
   private prebufferBytes = 0;
   private startedAt: string | null = null;
   private bytesWritten = 0;
+  private lastChunkAt: string | null = null;
   private shared = false;
   private readonly maxPrebuffer = 64 * 1024;
 
@@ -86,7 +90,7 @@ export class Mp3StreamServer {
       );
       return;
     }
-    if (url.pathname !== this.streamPath() && !(url.pathname === '/stream/audio.mp3' && !this.token)) {
+    if (url.pathname !== this.streamPath()) {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Not found');
       return;
@@ -104,35 +108,67 @@ export class Mp3StreamServer {
     });
 
     // Send the current MP3 frame buffer so new listeners start immediately.
-    for (const chunk of this.prebuffer) res.write(chunk);
-    const listener: Listener = { res, startedAt: Date.now(), bytes: 0 };
+    try {
+      for (const chunk of this.prebuffer) res.write(chunk);
+    } catch (error) {
+      res.destroy();
+      logger.warn('stream', 'Could not send prebuffer to listener', { message: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    const listener: Listener = { res, startedAt: Date.now(), bytes: 0, cleaned: false };
     this.listeners.add(listener);
     logger.info('stream', 'Listener connected', { listeners: this.listeners.size, ip: req.socket.remoteAddress });
 
-    req.on('close', () => {
+    const cleanup = () => {
+      if (listener.cleaned) return;
+      listener.cleaned = true;
       this.listeners.delete(listener);
       logger.info('stream', 'Listener disconnected', { listeners: this.listeners.size });
-    });
-    res.on('error', () => {
-      this.listeners.delete(listener);
-    });
+    };
+
+    res.on('close', cleanup);
+    req.on('aborted', cleanup);
+
+    if (req.aborted) cleanup();
   }
 
   write(chunk: Buffer): void {
+    if (chunk.length === 0) return;
     this.bytesWritten += chunk.length;
+    this.lastChunkAt = new Date().toISOString();
     this.prebuffer.push(chunk);
     this.prebufferBytes += chunk.length;
     while (this.prebufferBytes > this.maxPrebuffer && this.prebuffer.length > 1) {
       const removed = this.prebuffer.shift();
       if (removed) this.prebufferBytes -= removed.length;
     }
-    for (const listener of this.listeners) {
-      if (listener.res.writableEnded) {
+    for (const listener of [...this.listeners]) {
+      if (listener.cleaned || listener.res.destroyed || listener.res.writableEnded) {
+        if (!listener.cleaned) {
+          listener.cleaned = true;
+          this.listeners.delete(listener);
+        }
+        continue;
+      }
+      if (listener.res.writableLength > MAX_BUFFERED_BYTES) {
+        listener.cleaned = true;
         this.listeners.delete(listener);
+        try {
+          listener.res.destroy();
+        } catch {
+          // Ignore destroyed-response errors.
+        }
+        logger.warn('stream', 'Listener disconnected for slow consumption', { listeners: this.listeners.size });
         continue;
       }
       listener.bytes += chunk.length;
-      listener.res.write(chunk);
+      const ok = listener.res.write(chunk);
+      if (!ok) {
+        // Backpressure: Node will emit 'drain' when the buffer empties.
+        listener.res.once('drain', () => {
+          logger.debug('stream', 'Listener drained', { listeners: this.listeners.size });
+        });
+      }
     }
   }
 
@@ -156,11 +192,21 @@ export class Mp3StreamServer {
       publicUrlConfigured: Boolean(config.music.publicStreamUrl),
       bytesWritten: this.bytesWritten,
       startedAt: this.startedAt,
+      lastAudioChunkAt: this.lastChunkAt,
     };
   }
 
   async stop(): Promise<void> {
-    for (const listener of this.listeners) listener.res.end();
+    for (const listener of this.listeners) {
+      if (!listener.cleaned) {
+        listener.cleaned = true;
+        try {
+          listener.res.end();
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+    }
     this.listeners.clear();
     if (this.server) {
       await new Promise<void>((resolve) => this.server?.close(() => resolve()));

@@ -9,6 +9,7 @@ import { settings } from '../settings.js';
 import { getDb } from '../db/index.js';
 import type { AssistantApp } from '../app.js';
 import { completeChat } from '../ai/providers.js';
+import { validateStreamUrl } from '../music/streamValidation.js';
 import { commandRoles, setCommandRole } from '../imvu/commands.js';
 import type { Role } from '@imvu/bot';
 import {
@@ -121,7 +122,20 @@ export function createHttpServer(app: AssistantApp): http.Server {
   });
 
   server.get('/api/visitors', (_req, res) => {
-    res.json({ visitors: app.visitors.recent(100), total: app.visitors.count() });
+    res.json({
+      visitors: app.visitors.recent(100),
+      total: app.visitors.count(),
+      present: app.imvu.participants(),
+    });
+  });
+
+  server.get('/api/visitors/:id', (req, res) => {
+    const profile = app.visitors.get(String(req.params.id));
+    if (!profile) {
+      res.status(404).json({ error: 'Visitor not found.' });
+      return;
+    }
+    res.json({ visitor: profile, events: app.visitors.events(profile.user_id, 100) });
   });
 
   // ---- Welcome ----
@@ -229,11 +243,76 @@ export function createHttpServer(app: AssistantApp): http.Server {
   );
 
   // ---- IMVU connection ----
+  server.get('/api/imvu/status', (_req, res) => {
+    res.json({ imvu: app.imvu.status() });
+  });
+
+  server.get('/api/imvu/participants', (_req, res) => {
+    res.json({ participants: app.imvu.participants(), presence: app.imvu.presence() });
+  });
+
+  server.get('/api/imvu/conversations', (_req, res) => {
+    res.json({ threads: app.im.threads(), open: app.imvu.conversationList(), total: app.im.count() });
+  });
+
+  server.get('/api/imvu/conversations/:id', (req, res) => {
+    res.json({ messages: app.im.messages(String(req.params.id), 200) });
+  });
+
+  server.post(
+    '/api/imvu/conversations/:id/reply',
+    wrap(async (req, res) => {
+      const text = String((req.body as { text?: string }).text ?? '').trim();
+      if (!text) {
+        res.status(400).json({ error: 'Message text is required.' });
+        return;
+      }
+      await app.imvu.sendDirectMessage(String(req.params.id), text.slice(0, 900));
+      res.json({ ok: true, messages: app.im.messages(String(req.params.id), 200) });
+    }),
+  );
+
+  server.post(
+    '/api/imvu/connect',
+    wrap(async (_req, res) => {
+      await app.imvu.start();
+      res.json({ ok: true, imvu: app.imvu.status() });
+    }),
+  );
+
+  server.post(
+    '/api/imvu/disconnect',
+    wrap(async (_req, res) => {
+      await app.imvu.stop();
+      res.json({ ok: true, imvu: app.imvu.status() });
+    }),
+  );
+
+  server.post(
+    '/api/imvu/room/join',
+    wrap(async (req, res) => {
+      const roomId = String((req.body as { roomId?: string }).roomId ?? '').trim();
+      if (!/^[0-9]+(-[0-9]+)?$/.test(roomId)) {
+        res.status(400).json({ error: 'Room id must look like 12345678 or 12345678-1.' });
+        return;
+      }
+      await app.imvu.joinRoom(roomId);
+      res.json({ ok: true, imvu: app.imvu.status() });
+    }),
+  );
+
+  server.post(
+    '/api/imvu/room/leave',
+    wrap(async (_req, res) => {
+      await app.imvu.leaveRoom();
+      res.json({ ok: true, imvu: app.imvu.status() });
+    }),
+  );
+
   server.post(
     '/api/imvu/reconnect',
     wrap(async (_req, res) => {
-      await app.imvu.stop();
-      await app.imvu.start();
+      await app.imvu.reconnect();
       res.json({ ok: true, imvu: app.imvu.status() });
     }),
   );
@@ -255,7 +334,7 @@ export function createHttpServer(app: AssistantApp): http.Server {
     '/api/imvu/leave',
     wrap(async (_req, res) => {
       await app.imvu.leaveRoom();
-      res.json({ ok: true });
+      res.json({ ok: true, imvu: app.imvu.status() });
     }),
   );
 
@@ -364,41 +443,60 @@ export function createHttpServer(app: AssistantApp): http.Server {
         res.status(400).json({ error: 'A stream URL is required.' });
         return;
       }
-      try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 8000);
-        const response = await fetch(url, { method: 'GET', signal: controller.signal, headers: { Range: 'bytes=0-0' } });
-        clearTimeout(timeout);
-        const contentType = response.headers.get('content-type') || '';
-        const ok = response.ok || response.status === 206;
-        res.json({
-          url,
-          reachable: ok,
-          status: response.status,
-          contentType,
-          mp3Compatible: /audio\/mpeg|audio\/mp3/i.test(contentType),
-          note: ok
-            ? contentType
-              ? `Stream responded with ${response.status} (${contentType}).`
-              : 'Stream responded, but no content-type was reported.'
-            : `Stream returned HTTP ${response.status}.`,
-        });
-      } catch (error) {
-        res.status(200).json({
-          url,
-          reachable: false,
-          status: 0,
-          contentType: '',
-          mp3Compatible: false,
-          note: error instanceof Error ? error.message : String(error),
-        });
-      }
+      const result = await validateStreamUrl(url);
+      res.json(result);
     }),
   );
+
+  server.get('/api/music/status', (_req, res) => {
+    res.json(app.music.status());
+  });
 
   server.get('/api/music/queue', (_req, res) => {
     res.json({ queue: app.music.player.pendingQueue(), maxQueue: app.music.player.maxQueue });
   });
+
+  server.post(
+    '/api/music/pause',
+    wrap(async (_req, res) => {
+      await app.music.player.pause();
+      res.json({ ok: true, music: app.music.status() });
+    }),
+  );
+
+  server.post(
+    '/api/music/resume',
+    wrap(async (_req, res) => {
+      await app.music.player.resume();
+      res.json({ ok: true, music: app.music.status() });
+    }),
+  );
+
+  server.post(
+    '/api/music/skip',
+    wrap(async (_req, res) => {
+      await app.music.player.skip();
+      res.json({ ok: true, music: app.music.status() });
+    }),
+  );
+
+  server.get('/api/radio/status', (_req, res) => {
+    res.json({ radio: app.imvu.radioInfo, permission: app.imvu.radioPermission });
+  });
+
+  server.post(
+    '/api/radio/start',
+    wrap(async (_req, res) => {
+      res.json({ ok: true, radio: await app.imvu.startRadio() });
+    }),
+  );
+
+  server.post(
+    '/api/radio/stop',
+    wrap(async (_req, res) => {
+      res.json({ ok: true, radio: await app.imvu.stopRadio() });
+    }),
+  );
 
   server.post(
     '/api/music/play',
@@ -575,6 +673,64 @@ export function createHttpServer(app: AssistantApp): http.Server {
   });
 
   // ---- AI helpers ----
+  server.post(
+    '/api/ai/chat',
+    wrap(async (req, res) => {
+      const body = req.body as { message?: string; messages?: Array<{ role: string; content: string }> };
+      const message = String(body.message ?? '').trim();
+      if (!message && !Array.isArray(body.messages)) {
+        res.status(400).json({ error: 'A message is required.' });
+        return;
+      }
+      const history = Array.isArray(body.messages)
+        ? body.messages
+            .filter((entry) => entry && typeof entry.content === 'string' && ['user', 'assistant'].includes(entry.role))
+            .slice(-20)
+        : [{ role: 'user', content: message.slice(0, 2000) }];
+      try {
+        const reply = await completeChat([
+          { role: 'system', content: `Personality: ${settings.aiPersonality()}\n${settings.aiSystemPrompt()}` },
+          ...(history as Array<{ role: 'user' | 'assistant'; content: string }>),
+        ]);
+        res.json({ ok: true, reply, provider: settings.aiProvider(), model: settings.aiModel() });
+      } catch (error) {
+        res.status(502).json({ error: error instanceof Error ? error.message : String(error) });
+      }
+    }),
+  );
+
+  server.post('/api/ai/config', (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const patch = (body.settings ?? body) as Record<string, unknown>;
+    const allowed: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(patch)) {
+      if (key.startsWith('ai.')) allowed[key] = value;
+    }
+    if (Object.keys(allowed).length === 0) {
+      res.status(400).json({ error: 'No AI settings were supplied.' });
+      return;
+    }
+    settings.update(allowed);
+    res.json({ ok: true, settings: settings.snapshot().ai });
+  });
+
+  server.get('/api/ai/memory', (_req, res) => {
+    res.json({ memories: app.memory.list(300), users: app.memory.users(), total: app.memory.count() });
+  });
+
+  server.delete('/api/ai/memory', (_req, res) => {
+    res.json({ ok: true, removed: app.memory.clearAll() });
+  });
+
+  server.delete('/api/ai/memory/:id', (req, res) => {
+    app.memory.remove(Number(req.params.id));
+    res.json({ ok: true });
+  });
+
+  server.delete('/api/ai/memory/user/:userId', (req, res) => {
+    res.json({ ok: true, removed: app.memory.clearUser(String(req.params.userId)) });
+  });
+
   server.post(
     '/api/ai/test',
     wrap(async (req, res) => {

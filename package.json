@@ -13,6 +13,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test --experimental-strip-types \"tests/**/*.test.ts\"",
     "migrate": "tsx src/db/migrate.ts",
     "hash-password": "tsx src/tools/hash-password.ts",
     "check-imvu": "tsx src/tools/check-imvu.ts"

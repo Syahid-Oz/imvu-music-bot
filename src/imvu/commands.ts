@@ -42,8 +42,27 @@ export function commandRoles(): Array<{ command: string; role: Role }> {
   return [...roleOverrides.entries()].map(([command, role]) => ({ command, role })).sort((a, b) => a.command.localeCompare(b.command));
 }
 
+/**
+ * Decide whether a role may run a command in a given source.
+ * IMs have no room roles: in a one-to-one IM, everyone can use commands that need
+ * `everyone` or `moderator`. Owner and admin commands stay protected.
+ * Group IMs and rooms use the real role hierarchy.
+ */
+export function canRunCommand(
+  command: string,
+  role: Role,
+  source: { type: 'room' | 'conversation'; group?: boolean },
+): boolean {
+  if (role === 'admin') return true;
+  const required = commandRole(command);
+  if (source.type === 'conversation' && !source.group) {
+    return ROLE_RANK[required] <= ROLE_RANK.moderator;
+  }
+  return ROLE_RANK[role] >= ROLE_RANK[required];
+}
+
 function permissionFor(command: string) {
-  return (ctx: CommandContext): boolean => ROLE_RANK[ctx.role] >= ROLE_RANK[commandRole(command)];
+  return (ctx: CommandContext): boolean => canRunCommand(command, ctx.role, ctx.source);
 }
 
 function clip(text: string, max = 400): string {
@@ -65,14 +84,14 @@ export function registerCommands(bot: Bot, deps: Deps): void {
     usage: string,
     handler: (ctx: CommandContext) => Promise<void> | void,
   ) => {
-    bot.command(name, { description, usage, sources: ['room'], permission: permissionFor(name) }, handler);
+    bot.command(name, { description, usage, permission: permissionFor(name), cooldown: name === 'help' ? 5_000 : 0 }, handler);
   };
 
   define('help', 'List the commands you can use', '', async (ctx) => {
-    const canUse = (command: string) => ROLE_RANK[ctx.role] >= ROLE_RANK[commandRole(command)];
-    const publicCmds = ['about', 'status', 'welcome', 'queue', 'nowplaying'];
+    const canUse = (command: string) => canRunCommand(command, ctx.role, ctx.source);
+    const publicCmds = ['about', 'status', 'here', 'userinfo', 'welcome', 'queue', 'nowplaying'];
     const controlCmds = ['play', 'pause', 'resume', 'skip', 'stop', 'volume', 'shuffle', 'repeat'];
-    const ownerCmds = ['ai', 'position', 'setposition', 'resetposition'];
+    const ownerCmds = ['ai', 'radio', 'position', 'setposition', 'resetposition'];
     const parts = [publicCmds.filter(canUse).map((c) => `${settings.prefix()}${c}`).join(' ')];
     const controls = controlCmds.filter(canUse);
     if (controls.length) parts.push(`Music: ${controls.map((c) => `${settings.prefix()}${c}`).join(' ')}`);
@@ -99,6 +118,69 @@ export function registerCommands(bot: Bot, deps: Deps): void {
           `Queue ${np.queueLength}`,
       ),
     );
+  });
+
+  define('here', 'List who is in the room', '', async (ctx) => {
+    const people = imvu.participants();
+    if (people.length === 0) {
+      await ctx.reply('No one is listed in the room right now.');
+      return;
+    }
+    const names = people.slice(0, 12).map((p) => p.displayName || p.username || p.userId);
+    await ctx.reply(clip(`${people.length} here: ${names.join(', ')}${people.length > 12 ? '…' : ''}`, 420));
+  });
+
+  define('userinfo', 'Show a visitor profile', '<name>', async (ctx) => {
+    const query = ctx.argText.trim().toLowerCase();
+    const people = imvu.participants();
+    const target = query
+      ? people.find((p) =>
+          [p.displayName, p.username, p.userId].some((value) => value.toLowerCase().includes(query)),
+        )
+      : people.find((p) => p.userId === ctx.author.id);
+    if (!target) {
+      await ctx.reply(
+        query ? `No one matching "${clip(query, 40)}" is in the room.` : `Usage: ${settings.prefix()}userinfo <name>`,
+      );
+      return;
+    }
+    await ctx.reply(
+      clip(
+        `${target.displayName || target.username} (@${target.username || 'unknown'}) · id ${target.userId} · ` +
+          `${target.seatNumber !== null ? `seat ${target.seatNumber}` : 'standing'} · ` +
+          `${target.joinedAt ? `joined ${target.joinedAt.slice(11, 16)} UTC` : 'join time unknown'}`,
+        400,
+      ),
+    );
+  });
+
+  define('radio', 'Read or control the IMVU room radio', 'status|on|off', async (ctx) => {
+    const arg = (ctx.args[0] || 'status').toLowerCase();
+    try {
+      if (arg === 'on') {
+        await imvu.startRadio();
+        await ctx.reply('Room radio started.');
+        return;
+      }
+      if (arg === 'off') {
+        await imvu.stopRadio();
+        await ctx.reply('Room radio stopped.');
+        return;
+      }
+      const radio = await imvu.refreshRadio();
+      if (!radio.supported) {
+        await ctx.reply(`This room has no radio. ${radio.lastError || ''}`.trim());
+        return;
+      }
+      await ctx.reply(
+        clip(
+          `Radio ${radio.playing ? 'playing' : 'stopped'}${radio.stationName ? ` · ${radio.stationName}` : ''}` +
+            `${imvu.radioPermission.canControl ? '' : ' · bot has no control rights'}`,
+        ),
+      );
+    } catch (error) {
+      await ctx.reply(clip(`Radio error: ${error instanceof Error ? error.message : String(error)}`, 300));
+    }
   });
 
   define('welcome', 'Welcome system status', '', async (ctx) => {
@@ -245,5 +327,5 @@ export function registerCommands(bot: Bot, deps: Deps): void {
     );
   });
 
-  logger.info('commands', 'Room commands registered', { count: 17, prefix: settings.prefix() });
+  logger.info('commands', 'Room and IM commands registered', { count: 20, prefix: settings.prefix() });
 }

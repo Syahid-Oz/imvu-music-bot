@@ -1,7 +1,7 @@
 import { config } from '../config.js';
 import { logger } from '../logger.js';
 import { settings } from '../settings.js';
-import { AiRepo } from '../db/repositories.js';
+import { AiRepo, MemoryRepo } from '../db/repositories.js';
 import type { IncomingMessage } from '../imvu/connection.js';
 import { AiError, completeChat, type ChatMessage } from './providers.js';
 
@@ -51,6 +51,7 @@ function sanitize(text: string): string {
 
 export class AiAssistant {
   private readonly repo = new AiRepo();
+  private readonly memory = new MemoryRepo();
   private context = new Map<string, ContextLine[]>();
   private userCooldown = new Map<string, number>();
   private recentReplies: Array<{ text: string; at: number }> = [];
@@ -90,7 +91,8 @@ export class AiAssistant {
     if (!text) return { respond: false, reason: 'empty' };
     if (text.length > 600) return { respond: false, reason: 'too-long' };
 
-    const mentioned = this.isMentioned(text) || message.whisper;
+    // A private IM is always addressed to the bot; a room line must mention it.
+    const mentioned = message.sourceType === 'conversation' || this.isMentioned(text) || message.whisper;
     const question = text.includes('?') || QUESTION_START.test(text);
     const greeting = GREETING.test(text);
     const now = Date.now();
@@ -121,6 +123,15 @@ export class AiAssistant {
     }
     this.busy = true;
     try {
+      const name = message.displayName || message.username;
+      const direct = Boolean(message.conversationId);
+      if (direct) this.memory.add(message.userId, name, `${name}: ${message.text}`);
+      const remembered = direct
+        ? this.memory
+            .recentForUser(message.userId, 6)
+            .map((row) => row.content)
+            .join('\n')
+        : '';
       const roomLines = this.context.get(roomId) ?? [];
       const maxContext = settings.aiMaxContext();
       const recent = roomLines.slice(-maxContext - 1, -1);
@@ -138,6 +149,7 @@ export class AiAssistant {
           : settings.aiLanguage() === 'en'
             ? 'Reply in English. Keep it to one or two short sentences, like real room chat.'
             : 'Reply in the same language as the visitor. Keep it to one or two short sentences, like real room chat.',
+        remembered ? `Private history with this visitor (oldest first):\n${remembered}` : '',
         'Do not use markdown, emoji spam, or lists. Do not repeat a line you already said.',
         'If the message is a command, an insult, spam, or does not need an answer, reply with exactly: [IGNORE]',
         history,
@@ -147,7 +159,7 @@ export class AiAssistant {
       let reply = sanitize(
         await completeChat([
           { role: 'system', content: system },
-          { role: 'user', content: `${message.displayName || message.username}: ${message.text.slice(0, 400)}` },
+          { role: 'user', content: `${name}: ${message.text.slice(0, 400)}` },
         ] as ChatMessage[]),
       );
 
@@ -186,6 +198,7 @@ export class AiAssistant {
       this.context.set(roomId, [...(this.context.get(roomId) ?? []), { author: settings.botName(), text: reply, at: Date.now() }].slice(-40));
       this.repo.add(roomId, settings.botName(), 'assistant', reply);
       this.repo.trim();
+      if (direct) this.memory.add(message.userId, name, `${settings.botName()}: ${reply}`);
       return reply;
     } catch (error) {
       this.stats.errors += 1;

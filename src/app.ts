@@ -7,7 +7,7 @@ import { registerCommands } from './imvu/commands.js';
 import { AiAssistant } from './ai/assistant.js';
 import { WelcomeService } from './welcome/service.js';
 import { MusicService } from './music/service.js';
-import { VisitorsRepo, WelcomeRepo, MusicRepo, PositionsRepo, OutfitPresetsRepo, LogsRepo } from './db/repositories.js';
+import { VisitorsRepo, WelcomeRepo, MusicRepo, PositionsRepo, OutfitPresetsRepo, LogsRepo, ImRepo, MemoryRepo } from './db/repositories.js';
 
 export class AssistantApp extends EventEmitter {
   readonly imvu = new ImvuConnection();
@@ -20,6 +20,8 @@ export class AssistantApp extends EventEmitter {
   readonly positions = new PositionsRepo();
   readonly outfitPresets = new OutfitPresetsRepo();
   readonly logs = new LogsRepo();
+  readonly im = new ImRepo();
+  readonly memory = new MemoryRepo();
   readonly startedAt = Date.now();
   private wired = false;
 
@@ -75,12 +77,16 @@ export class AssistantApp extends EventEmitter {
   private async handleRoomMessage(message: IncomingMessage): Promise<void> {
     if (message.isCommand) return;
     if (!settings.aiEnabled()) return;
-    const roomId = this.imvu.roomId || 'default';
+    const contextId = message.conversationId ? `im:${message.conversationId}` : this.imvu.roomId || 'default';
     try {
-      const reply = await this.ai.handle(roomId, message);
+      const reply = await this.ai.handle(contextId, message);
       if (!reply) return;
       await message.reply(reply);
-      logger.info('ai', 'Replied in room', { user: message.username, reply: reply.slice(0, 160) });
+      logger.info(message.conversationId ? 'inbox' : 'ai', 'AI reply sent', {
+        user: message.username,
+        direct: Boolean(message.conversationId),
+        reply: reply.slice(0, 160),
+      });
       this.emit('update');
     } catch (error) {
       logger.error('ai', 'Could not deliver AI reply', { message: error instanceof Error ? error.message : String(error) });
@@ -110,6 +116,8 @@ export class AssistantApp extends EventEmitter {
         welcomeTemplates: this.welcomeRepo.list().length,
         queue: this.musicRepo.pending().length,
         positions: this.positions.list().length,
+        conversations: this.im.threads().length,
+        memories: this.memory.count(),
       },
     };
   }

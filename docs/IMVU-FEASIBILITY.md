@@ -153,3 +153,32 @@ Sources: `node_modules/@imvu/client/dist/resources/RoomRadio.d.ts`,
 
 This project reports those limits in the dashboard, in chat commands, and in this
 document, rather than pretending the avatar is under the bot's control.
+
+## 8. Manual departure, reconnection and presence
+
+- Manual **Leave Room** sets an intentional-departure flag. The bot stays out of the
+  room and the watchdog does not reconnect.
+- Unexpected disconnections and connect failures still reconnect with backoff.
+- Booted accounts do not rejoin automatically.
+- **Join Room** clears the intentional-departure flag and joins the selected room.
+- **Reconnect** performs an explicit reconnect.
+- Room switching leaves the current room before joining another room.
+- Presence is reported as separate states: account authenticated, client connected,
+  room session open, and bot participant detected. An open chat session is not treated
+  as proof that the bot is in the participant list.
+
+## 9. Radio permissions and listener tracking
+
+- Radio availability is reported separately from read and control permission.
+- Reading radio status needs no special rights. Changing the station needs owner or
+  moderator rights.
+- The bot uses `BotRoom.roleOf()` to verify the account role.
+- Radio updates can be watched through `RoomRadio.watch()` when available; otherwise
+  controlled polling is used.
+- MP3 listener counts are based on genuinely open HTTP responses. Disconnected and
+  aborted clients are removed. Slow clients are disconnected when their buffered
+  data exceeds a safe limit.
+- Stream validation requires HTTPS, rejects localhost and private-network targets,
+  follows redirects safely, checks HTTP status, checks audio/mpeg, and reads audio
+  bytes with a timeout.
+- Even an active stream connection cannot prove that a visitor has unmuted IMVU audio.

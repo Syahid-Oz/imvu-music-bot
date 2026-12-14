@@ -192,8 +192,31 @@ export class OutfitPresetsRepo {
   }
 }
 
+export interface VisitorEventRow {
+  id: number;
+  user_id: string;
+  type: string;
+  detail: string | null;
+  created_at: string;
+}
+
 export class VisitorsRepo {
   constructor(private readonly conn: DB = getDb()) {}
+
+  recordEvent(userId: string, type: 'join' | 'leave' | 'greeted' | 'message', detail?: string): void {
+    this.conn
+      .prepare('INSERT INTO visitor_events (user_id, type, detail, created_at) VALUES (?, ?, ?, ?)')
+      .run(userId, type, detail ?? null, nowIso());
+    this.conn
+      .prepare('DELETE FROM visitor_events WHERE id < (SELECT MAX(id) - 20000 FROM visitor_events)')
+      .run();
+  }
+
+  events(userId: string, limit = 100): VisitorEventRow[] {
+    return this.conn
+      .prepare('SELECT * FROM visitor_events WHERE user_id = ? ORDER BY id DESC LIMIT ?')
+      .all(userId, Math.min(limit, 500)) as VisitorEventRow[];
+  }
 
   recordJoin(input: { userId: string; username?: string; displayName?: string }): { visitor: VisitorRow; returning: boolean } {
     const now = nowIso();
@@ -492,5 +515,118 @@ export class AiRepo {
 
   trim(keep = 400): void {
     this.conn.prepare('DELETE FROM ai_messages WHERE id < (SELECT MAX(id) - ? FROM ai_messages)').run(keep);
+  }
+}
+
+export interface MemoryRow {
+  id: number;
+  user_id: string;
+  username: string | null;
+  content: string;
+  created_at: string;
+}
+
+/** Per-visitor facts the assistant keeps, so it can recognise people across sessions. */
+export class MemoryRepo {
+  constructor(private readonly conn: DB = getDb()) {}
+
+  add(userId: string, username: string | null, content: string): void {
+    const text = content.replace(/\s+/g, ' ').trim().slice(0, 300);
+    if (!text) return;
+    this.conn
+      .prepare('INSERT INTO ai_memories (user_id, username, content, created_at) VALUES (?, ?, ?, ?)')
+      .run(userId, username, text, nowIso());
+    this.conn
+      .prepare('DELETE FROM ai_memories WHERE user_id = ? AND id < (SELECT MAX(id) - 30 FROM ai_memories WHERE user_id = ?)')
+      .run(userId, userId);
+  }
+
+  recentForUser(userId: string, limit = 6): MemoryRow[] {
+    const rows = this.conn
+      .prepare('SELECT * FROM ai_memories WHERE user_id = ? ORDER BY id DESC LIMIT ?')
+      .all(userId, Math.min(limit, 12)) as MemoryRow[];
+    return rows.reverse();
+  }
+
+  list(limit = 200): MemoryRow[] {
+    return this.conn.prepare('SELECT * FROM ai_memories ORDER BY id DESC LIMIT ?').all(Math.min(limit, 500)) as MemoryRow[];
+  }
+
+  users(): Array<{ user_id: string; username: string | null; entries: number; last_seen: string }> {
+    return this.conn
+      .prepare(
+        'SELECT user_id, MAX(username) AS username, COUNT(*) AS entries, MAX(created_at) AS last_seen FROM ai_memories GROUP BY user_id ORDER BY last_seen DESC',
+      )
+      .all() as Array<{ user_id: string; username: string | null; entries: number; last_seen: string }>;
+  }
+
+  count(): number {
+    return (this.conn.prepare('SELECT COUNT(*) AS n FROM ai_memories').get() as { n: number }).n;
+  }
+
+  remove(id: number): void {
+    this.conn.prepare('DELETE FROM ai_memories WHERE id = ?').run(id);
+  }
+
+  clearUser(userId: string): number {
+    return this.conn.prepare('DELETE FROM ai_memories WHERE user_id = ?').run(userId).changes;
+  }
+
+  clearAll(): number {
+    return this.conn.prepare('DELETE FROM ai_memories').run().changes;
+  }
+}
+
+export interface ImMessageRow {
+  id: number;
+  conversation_id: string;
+  user_id: string;
+  author: string;
+  direction: string;
+  content: string;
+  created_at: string;
+}
+
+/** Private and group IM history. One row per message, grouped by conversation id. */
+export class ImRepo {
+  constructor(private readonly conn: DB = getDb()) {}
+
+  add(input: { conversationId: string; userId: string; author: string; direction: 'in' | 'out'; content: string }): void {
+    this.conn
+      .prepare(
+        'INSERT INTO im_messages (conversation_id, user_id, author, direction, content, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(input.conversationId, input.userId, input.author, input.direction, input.content.slice(0, 1000), nowIso());
+    this.conn
+      .prepare('DELETE FROM im_messages WHERE id < (SELECT MAX(id) - 5000 FROM im_messages)')
+      .run();
+  }
+
+  messages(conversationId: string, limit = 100): ImMessageRow[] {
+    const rows = this.conn
+      .prepare('SELECT * FROM im_messages WHERE conversation_id = ? ORDER BY id DESC LIMIT ?')
+      .all(conversationId, Math.min(limit, 300)) as ImMessageRow[];
+    return rows.reverse();
+  }
+
+  threads(): Array<{ conversation_id: string; author: string; user_id: string; content: string; created_at: string; messages: number }> {
+    return this.conn
+      .prepare(
+        `SELECT m.conversation_id, m.author, m.user_id, m.content, m.created_at, t.messages
+         FROM im_messages m
+         JOIN (
+           SELECT conversation_id, MAX(id) AS last_id, COUNT(*) AS messages FROM im_messages GROUP BY conversation_id
+         ) t ON t.last_id = m.id
+         ORDER BY m.id DESC`,
+      )
+      .all() as Array<{ conversation_id: string; author: string; user_id: string; content: string; created_at: string; messages: number }>;
+  }
+
+  count(): number {
+    return (this.conn.prepare('SELECT COUNT(*) AS n FROM im_messages').get() as { n: number }).n;
+  }
+
+  clear(): number {
+    return this.conn.prepare('DELETE FROM im_messages').run().changes;
   }
 }

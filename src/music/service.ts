@@ -82,24 +82,40 @@ export class MusicService {
 
   status(): Record<string, unknown> {
     const np = this.player.nowPlaying();
+    const stream = this.player.stream.status();
+    const radio = this.imvu.radioInfo;
+    const streamHealthy =
+      Boolean(stream.listening) &&
+      Boolean(stream.publicUrlConfigured) &&
+      String(stream.publicUrl || '').startsWith('https://') &&
+      (typeof stream.lastAudioChunkAt === 'string' || Number(stream.bytesWritten || 0) > 0);
+    const botStreamSelected = Boolean(radio.stationUrl) && radio.stationUrl === this.player.stream.publicUrl();
     return {
       ...np,
       mode: settings.musicMode(),
       enabled: settings.musicEnabled(),
       radioPush: this.radioPush,
-      imvuRadio: this.imvu.radioInfo,
-      audibleInImvu: this.audibleInImvu(),
-      audibleNote: this.audibleInImvu()
-        ? 'Visitors hear this through the IMVU room radio, which plays the bot\'s MP3 stream URL.'
-        : 'Audio is not reaching IMVU visitors. The bot is either in local mode, the room has no radio, or the public HTTPS stream URL is not configured.',
+      imvuRadio: radio,
+      imvuRadioPermission: this.imvu.radioPermission,
+      audibleNote:
+        'The indicators below show configuration and connections. They cannot prove that a visitor has unmuted IMVU audio.',
+      radioConfigured: Boolean(radio.supported),
+      radioPlaying: Boolean(radio.playing),
+      botStreamSelected,
+      streamHealth: {
+        listening: Boolean(stream.listening),
+        publicUrlConfigured: Boolean(stream.publicUrlConfigured),
+        publicUrlIsHttps: String(stream.publicUrl || '').startsWith('https://'),
+        lastAudioChunkAt: stream.lastAudioChunkAt ?? null,
+        bytesWritten: stream.bytesWritten,
+        activeListeners: stream.listeners,
+        healthy: streamHealthy,
+      },
+      listenerStatus: {
+        count: stream.listeners,
+        connected: Number(stream.listeners || 0) > 0,
+      },
     };
   }
 
-  /** True only when the room radio is actually playing our stream. */
-  audibleInImvu(): boolean {
-    if (settings.musicMode() !== 'radio') return false;
-    const radio = this.imvu.radioInfo;
-    if (!radio.supported || !radio.playing || !radio.stationUrl) return false;
-    return radio.stationUrl === this.player.stream.publicUrl();
-  }
 }

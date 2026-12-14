@@ -11,6 +11,12 @@ const state = {
   commands: [],
   playlists: [],
   welcome: null,
+  visitorDetail: null,
+  inbox: { threads: [], open: [], messages: [] },
+  activeConversation: null,
+  memories: [],
+  memoryUsers: [],
+  diagnostics: null,
   socket: null,
   autoLogs: true,
   lastRender: 0,
@@ -27,6 +33,10 @@ const PAGES = [
   { id: 'music', label: 'Music Player', icon: 'i-music', sub: 'Playback engine and IMVU room radio', render: renderMusic },
   { id: 'queue', label: 'Music Queue', icon: 'i-queue', sub: 'Queue and playlists', render: renderQueue, enter: loadPlaylists },
   { id: 'room', label: 'Room Settings', icon: 'i-room', sub: 'Room, bot identity and command permissions', render: renderRoom, enter: loadCommands },
+  { id: 'visitors', label: 'Visitor Management', icon: 'i-people', sub: 'Profiles, presence and visit history', render: renderVisitors, enter: loadVisitors },
+  { id: 'inbox', label: 'Inbox & Conversations', icon: 'i-inbox', sub: 'Private and group IM threads', render: renderInbox, enter: loadInbox },
+  { id: 'memory', label: 'AI Memory', icon: 'i-brain', sub: 'What the assistant remembers about visitors', render: renderMemory, enter: loadMemory },
+  { id: 'diagnostics', label: 'System Diagnostics', icon: 'i-pulse', sub: 'Runtime, database and capability checks', render: renderDiagnostics, enter: loadDiagnostics },
   { id: 'logs', label: 'Logs', icon: 'i-logs', sub: 'Structured activity log', render: renderLogs, enter: loadLogs },
   { id: 'config', label: 'Configuration', icon: 'i-config', sub: 'Runtime, security and maintenance', render: renderConfig, enter: loadDbInfo },
 ];
@@ -44,6 +54,8 @@ function h(tag, attrs = {}, ...children) {
     else if (key === 'disabled') node.disabled = Boolean(value);
     else if (key.startsWith('on') && typeof value === 'function') node.addEventListener(key.slice(2), value);
     else if (key === 'html') node.innerHTML = value;
+    // Set styles through CSSOM: a style attribute would be blocked by the CSP.
+    else if (key === 'style') node.style.cssText = value;
     else node.setAttribute(key, value);
   }
   const add = (child) => {
@@ -190,7 +202,7 @@ function renderOverview(S) {
     h(
       'div',
       { class: 'grid cols-4' },
-      statCard('Listeners', String(music.stream.listeners), music.audibleInImvu ? 'Audible in IMVU' : 'Not reaching IMVU'),
+      statCard('Listeners', String(music.stream.listeners), music.listenerStatus?.connected ? 'Listener connected' : 'No listeners connected'),
       statCard('Queue', String(music.queueLength), 'Pending tracks'),
       statCard('Visitors', String(S.counts.visitors), 'Stored visitor records'),
       statCard('Uptime', fmtDuration(S.system.uptimeSeconds), `${S.system.memoryMb} MB RSS · Node ${S.system.node}`),
@@ -416,6 +428,10 @@ function renderConnection(S) {
           kvRow('On air', imvu.radio.playing ? h('span', { class: 'tag green' }, 'Playing') : h('span', { class: 'tag gray' }, 'Stopped')),
           kvRow('Station URL', imvu.radio.stationUrl || '—'),
           kvRow('Station name', imvu.radio.stationName || '—'),
+          kvRow('Bot room role', imvu.radioPermission?.role || '—'),
+          kvRow('Can read radio', imvu.radioPermission?.canRead ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag amber' }, 'No')),
+          kvRow('Can change radio', imvu.radioPermission?.canControl ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag amber' }, 'No')),
+          imvu.radioPermission?.reason ? kvRow('Permission note', imvu.radioPermission.reason) : null,
           imvu.radio.lastError ? kvRow('Last error', imvu.radio.lastError) : null,
         ),
         h(
@@ -478,8 +494,8 @@ function renderConnection(S) {
         { class: 'kv' },
         kvRow('Authenticated', imvu.presence?.authenticated ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag red' }, 'No')),
         kvRow('Client connected', imvu.presence?.clientConnected ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag red' }, 'No')),
-        kvRow('Room joined', imvu.presence?.roomJoined ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag gray' }, 'No')),
-        kvRow('Bot in participant list', imvu.presence?.inRoom ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag amber' }, 'Not confirmed')),
+        kvRow('Room session', imvu.presence?.roomJoined ? h('span', { class: 'tag green' }, 'Connected') : h('span', { class: 'tag gray' }, 'Not connected')),
+        kvRow('Participant presence', imvu.presence?.inRoom ? h('span', { class: 'tag green' }, 'Confirmed') : h('span', { class: 'tag amber' }, 'Not yet confirmed')),
         kvRow('Account identity', imvu.account ? `${imvu.account.displayName} (@${imvu.account.username})` : '—'),
         kvRow('Bot user id', imvu.presence?.botUserId || '—'),
         kvRow('Participants visible', String(imvu.presence?.participantCount ?? imvu.participantsOnline)),
@@ -867,20 +883,7 @@ function renderPosition(S) {
                       'Rename',
                     ),
                     ' ',
-                    h(
-                      'button',
-                      {
-                        class: 'btn small',
-                        onclick: async () => {
-                          try {
-                            await api(`/api/positions/${p.id}/apply`, { method: 'POST' });
-                          } catch (error) {
-                            toast(error.message, 'err');
-                          }
-                        },
-                      },
-                      'Apply',
-                    ),
+                    h('span', { class: 'tag gray' }, 'Reference only'),
                     ' ',
                     h(
                       'button',
@@ -1216,9 +1219,9 @@ function renderMusic(S) {
     { class: 'grid' },
     h(
       'div',
-      { class: 'banner ' + (music.audibleInImvu ? '' : 'blue'), style: music.audibleInImvu ? 'border-color:rgba(61,220,151,.35);background:rgba(61,220,151,.07);color:#c8f7e2' : '' },
-      h('b', {}, music.audibleInImvu ? 'Audible in IMVU. ' : 'Not yet audible in IMVU. '),
-      music.audibleNote,
+      { class: 'banner ' + (music.streamHealth?.healthy ? '' : 'blue'), style: music.streamHealth?.healthy ? 'border-color:rgba(61,220,151,.35);background:rgba(61,220,151,.07);color:#c8f7e2' : '' },
+      h('b', {}, music.listenerStatus?.connected ? 'Listener connected. ' : 'No listeners connected. '),
+      'Radio configured: ' + (music.radioConfigured ? 'yes' : 'no') + '; radio playing: ' + (music.radioPlaying ? 'yes' : 'no') + '; stream healthy: ' + (music.streamHealth?.healthy ? 'yes' : 'no') + '. ' + music.audibleNote,
     ),
     music.lastError
       ? h(
@@ -1326,6 +1329,9 @@ function renderMusic(S) {
           kvRow('Public URL configured', stream.publicUrlConfigured ? h('span', { class: 'tag green' }, 'Yes') : h('span', { class: 'tag amber' }, 'No')),
           kvRow('Stream server', stream.listening ? h('span', { class: 'tag green' }, `Listening :${stream.port}`) : h('span', { class: 'tag red' }, 'Down')),
           kvRow('Listeners', String(stream.listeners)),
+          kvRow('Last audio chunk', stream.lastAudioChunkAt ? relTime(stream.lastAudioChunkAt) : '—'),
+          kvRow('Stream health', music.streamHealth?.healthy ? h('span', { class: 'tag green' }, 'Healthy') : h('span', { class: 'tag amber' }, 'Not verified')),
+          kvRow('Listener status', music.listenerStatus?.connected ? h('span', { class: 'tag green' }, 'Connected') : h('span', { class: 'tag gray' }, 'No listeners')),
         ),
       ),
       card(
@@ -1970,6 +1976,493 @@ function renderConfig(S) {
 }
 
 /* ---------------------------------- App shell --------------------------------- */
+
+/* ------------------------------- Visitors ---------------------------------- */
+
+async function loadVisitors() {
+  try {
+    const data = await api('/api/visitors');
+    state.visitors = data.visitors || [];
+    state.visitorDetail = null;
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+async function loadVisitorDetail(userId) {
+  try {
+    state.visitorDetail = await api(`/api/visitors/${encodeURIComponent(userId)}`);
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+function renderVisitors(S) {
+  if (!S) return notReady();
+  const present = S.imvu.participants || [];
+  const returning = state.visitors.filter((v) => v.visits > 1).length;
+  const detail = state.visitorDetail;
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'grid cols-3' },
+      statCard('Known visitors', String(state.visitors.length), 'Stored visitor profiles'),
+      statCard('Returning', String(returning), 'More than one visit'),
+      statCard('In the room now', String(present.length), S.imvu.room.joined ? S.imvu.room.name : 'Bot is not in a room'),
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Present now',
+        'Live participant list from the IMVU room',
+        present.length
+          ? h(
+              'div',
+              { class: 'list' },
+              present.map((p) =>
+                h(
+                  'div',
+                  { class: 'list-row' },
+                  h('span', { class: 'grow' }, p.displayName || p.username || p.userId),
+                  h('span', { class: 'tag gray' }, p.seatNumber !== null ? `seat ${p.seatNumber}` : 'standing'),
+                  h('span', { class: 'mono muted' }, p.userId),
+                ),
+              ),
+            )
+          : h('p', { class: 'muted' }, 'No participants are visible.'),
+      ),
+      detail
+        ? card(
+            'Visitor profile',
+            `${detail.visitor.display_name || detail.visitor.username || detail.visitor.user_id}`,
+            h(
+              'div',
+              { class: 'kv' },
+              kvRow('User id', detail.visitor.user_id),
+              kvRow('Username', detail.visitor.username || '—'),
+              kvRow('Visits', String(detail.visitor.visits)),
+              kvRow('First seen', relTime(detail.visitor.first_seen)),
+              kvRow('Last seen', relTime(detail.visitor.last_seen)),
+              kvRow('Last greeted', detail.visitor.last_greeted_at ? relTime(detail.visitor.last_greeted_at) : 'Never'),
+            ),
+            h(
+              'div',
+              { class: 'list', style: 'margin-top:10px' },
+              (detail.events || []).map((event) =>
+                h(
+                  'div',
+                  { class: 'list-row' },
+                  h('span', { class: 'tag gray' }, event.type),
+                  h('span', { class: 'grow' }, event.detail || '—'),
+                  h('span', { class: 'muted mono' }, relTime(event.created_at)),
+                ),
+              ),
+              (detail.events || []).length === 0 ? h('p', { class: 'muted' }, 'No events recorded yet.') : null,
+            ),
+            h(
+              'button',
+              { class: 'btn small', style: 'margin-top:10px', onclick: () => { state.visitorDetail = null; renderPage(); } },
+              'Close profile',
+            ),
+          )
+        : card(
+            'No profile selected',
+            'Choose a visitor to inspect their history',
+            h('p', { class: 'muted' }, 'Visit history is recorded when a visitor joins or leaves the room.'),
+          ),
+    ),
+    card(
+      'Visitor profiles',
+      'Stored in SQLite and kept across restarts',
+      h(
+        'table',
+        { class: 'table' },
+        h('thead', {}, h('tr', {}, ['Visitor', 'Visits', 'First seen', 'Last seen', ''])),
+        h(
+          'tbody',
+          {},
+          state.visitors.map((visitor) =>
+            h(
+              'tr',
+              {},
+              h(
+                'td',
+                {},
+                h('strong', {}, visitor.display_name || visitor.username || visitor.user_id),
+                h('span', { class: 'mono muted' }, ` ${visitor.user_id}`),
+              ),
+              h('td', {}, String(visitor.visits)),
+              h('td', { class: 'muted' }, relTime(visitor.first_seen)),
+              h('td', { class: 'muted' }, relTime(visitor.last_seen)),
+              h(
+                'td',
+                {},
+                h('button', { class: 'btn small', onclick: () => loadVisitorDetail(visitor.user_id) }, 'View'),
+              ),
+            ),
+          ),
+        ),
+      ),
+      state.visitors.length === 0 ? h('p', { class: 'muted' }, 'No visitors recorded yet.') : null,
+    ),
+  );
+}
+
+/* --------------------------------- Inbox ----------------------------------- */
+
+async function loadInbox() {
+  try {
+    const data = await api('/api/imvu/conversations');
+    state.inbox.threads = data.threads || [];
+    state.inbox.open = data.open || [];
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+async function openConversation(id) {
+  try {
+    const data = await api(`/api/imvu/conversations/${encodeURIComponent(id)}`);
+    state.activeConversation = id;
+    state.inbox.messages = data.messages || [];
+    state.inbox.threads = state.inbox.threads.map((thread) =>
+      thread.conversation_id === id ? { ...thread, messages: thread.messages } : thread,
+    );
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+function renderInbox(S) {
+  if (!S) return notReady();
+  const active = state.activeConversation;
+  const threads = state.inbox.threads;
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'grid cols-3' },
+      statCard('Conversations', String(threads.length), 'Stored IM threads'),
+      statCard('Open now', String(state.inbox.open.length), 'Live IM conversations'),
+      statCard('IM replies', S.ai.enabled ? 'On' : 'Off', 'AI answers private messages while enabled'),
+    ),
+    h(
+      'div',
+      { class: 'split' },
+      card(
+        'Conversations',
+        'Private and group messages received by the bot',
+        threads.length
+          ? h(
+              'div',
+              { class: 'list' },
+              threads.map((thread) =>
+                h(
+                  'button',
+                  {
+                    class: `btn ghost small ${active === thread.conversation_id ? 'active' : ''}`,
+                    style: 'text-align:left',
+                    onclick: () => openConversation(thread.conversation_id),
+                  },
+                  h('strong', {}, thread.author || thread.user_id),
+                  h('span', { class: 'muted' }, ` · ${thread.messages} messages · ${relTime(thread.created_at)}`),
+                  h('div', { class: 'muted' }, thread.content.slice(0, 90)),
+                ),
+              ),
+            )
+          : h('p', { class: 'muted' }, 'No private messages yet. IM the bot account in IMVU to start a thread.'),
+      ),
+      card(
+        active ? `Conversation ${active}` : 'No conversation selected',
+        active ? 'Replies are sent as a normal IM from the bot account' : 'Select a thread to read it',
+        active
+          ? h(
+              'div',
+              {},
+              h(
+                'div',
+                { class: 'list', style: 'max-height:340px;overflow:auto' },
+                state.inbox.messages.map((message) =>
+                  h(
+                    'div',
+                    { class: 'list-row' },
+                    h('span', { class: `tag ${message.direction === 'out' ? 'blue' : 'gray'}` }, message.direction === 'out' ? 'bot' : 'visitor'),
+                    h('span', { class: 'grow' }, message.content),
+                    h('span', { class: 'muted mono' }, relTime(message.created_at)),
+                  ),
+                ),
+              ),
+              h(
+                'form',
+                {
+                  class: 'grid',
+                  style: 'margin-top:10px',
+                  onsubmit: async (event) => {
+                    event.preventDefault();
+                    const input = event.target.elements.text;
+                    const text = input.value.trim();
+                    if (!text) return;
+                    try {
+                      const result = await api(`/api/imvu/conversations/${encodeURIComponent(active)}/reply`, {
+                        method: 'POST',
+                        body: { text },
+                      });
+                      state.inbox.messages = result.messages || state.inbox.messages;
+                      input.value = '';
+                      toast('Reply sent');
+                      renderPage();
+                    } catch (error) {
+                      toast(error.message, 'err');
+                    }
+                  },
+                },
+                h('label', {}, 'Reply', h('textarea', { name: 'text', rows: '3', maxlength: '900', placeholder: 'Type a private reply…' })),
+                h('button', { class: 'btn primary', type: 'submit' }, 'Send IM'),
+              ),
+            )
+          : h('p', { class: 'muted' }, 'The bot only keeps threads it has received. It cannot start a new IM to an arbitrary user id.'),
+      ),
+    ),
+  );
+}
+
+/* -------------------------------- AI memory -------------------------------- */
+
+async function loadMemory() {
+  try {
+    const data = await api('/api/ai/memory');
+    state.memories = data.memories || [];
+    state.memoryUsers = data.users || [];
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+function renderMemory(S) {
+  if (!S) return notReady();
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'grid cols-3' },
+      statCard('Memory entries', String(state.memories.length), 'Recent private-chat lines'),
+      statCard('Remembered visitors', String(state.memoryUsers.length), 'People the AI can recognise'),
+      statCard('AI', S.ai.enabled ? 'On' : 'Off', `${S.ai.provider} · ${S.ai.model}`),
+    ),
+    card(
+      'Remembered visitors',
+      'Each visitor keeps a short private-chat history that is added to the AI prompt',
+      h(
+        'table',
+        { class: 'table' },
+        h('thead', {}, h('tr', {}, ['Visitor', 'Entries', 'Last update', ''])),
+        h(
+          'tbody',
+          {},
+          state.memoryUsers.map((user) =>
+            h(
+              'tr',
+              {},
+              h(
+                'td',
+                {},
+                h('strong', {}, user.username || user.user_id),
+                h('span', { class: 'mono muted' }, ` ${user.user_id}`),
+              ),
+              h('td', {}, String(user.entries)),
+              h('td', { class: 'muted' }, relTime(user.last_seen)),
+              h(
+                'td',
+                {},
+                h(
+                  'button',
+                  {
+                    class: 'btn small',
+                    onclick: async () => {
+                      if (!confirm(`Clear memory for ${user.username || user.user_id}?`)) return;
+                      try {
+                        await api(`/api/ai/memory/user/${encodeURIComponent(user.user_id)}`, { method: 'DELETE' });
+                        toast('Memory cleared');
+                        loadMemory();
+                      } catch (error) {
+                        toast(error.message, 'err');
+                      }
+                    },
+                  },
+                  'Forget',
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+      state.memoryUsers.length === 0 ? h('p', { class: 'muted' }, 'The assistant has no stored visitor memory yet.') : null,
+    ),
+    card(
+      'Recent memory entries',
+      'Newest first. These lines are included only in private replies to that visitor.',
+      h(
+        'table',
+        { class: 'table' },
+        h('thead', {}, h('tr', {}, ['Visitor', 'Content', 'When', ''])),
+        h(
+          'tbody',
+          {},
+          state.memories.slice(0, 100).map((memory) =>
+            h(
+              'tr',
+              {},
+              h('td', { class: 'mono' }, memory.username || memory.user_id),
+              h('td', {}, memory.content),
+              h('td', { class: 'muted' }, relTime(memory.created_at)),
+              h(
+                'td',
+                {},
+                h(
+                  'button',
+                  {
+                    class: 'btn small',
+                    onclick: async () => {
+                      try {
+                        await api(`/api/ai/memory/${memory.id}`, { method: 'DELETE' });
+                        loadMemory();
+                      } catch (error) {
+                        toast(error.message, 'err');
+                      }
+                    },
+                  },
+                  'Delete',
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'btn-row', style: 'margin-top:10px' },
+        h(
+          'button',
+          {
+            class: 'btn',
+            onclick: async () => {
+              if (!confirm('Clear all AI memory? This cannot be undone.')) return;
+              try {
+                await api('/api/ai/memory', { method: 'DELETE' });
+                toast('All memory cleared');
+                loadMemory();
+              } catch (error) {
+                toast(error.message, 'err');
+              }
+            },
+          },
+          'Clear all memory',
+        ),
+      ),
+    ),
+  );
+}
+
+/* ------------------------------- Diagnostics -------------------------------- */
+
+async function loadDiagnostics() {
+  try {
+    const [db, health] = await Promise.all([api('/api/system/db'), fetch('/healthz').then((r) => r.json())]);
+    state.diagnostics = { db, health };
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+  renderPage();
+}
+
+function renderDiagnostics(S) {
+  if (!S) return notReady();
+  const diag = state.diagnostics || {};
+  const caps = S.imvu.capabilities || {};
+  const checks = [
+    ['IMVU connection', S.imvu.state === 'online', S.imvu.state === 'online' ? 'Connected' : S.imvu.lastError || S.imvu.state],
+    ['Room joined', Boolean(S.imvu.room.joined), S.imvu.room.joined ? S.imvu.room.name || S.imvu.room.id : 'Not in a room'],
+    ['Bot present', Boolean(S.imvu.presence && S.imvu.presence.inRoom), 'Confirmed from the participant list'],
+    ['AI provider', Boolean(S.ai.configured || S.ai.provider === 'ollama'), S.ai.lastError || `${S.ai.provider} · ${S.ai.requests} requests`],
+    ['Music stream', Boolean(S.music.stream && S.music.stream.listening), S.music.stream?.publicUrl || 'Stream not listening'],
+    ['Room radio', Boolean(S.music.imvuRadio && S.music.imvuRadio.supported), S.music.imvuRadio?.stationUrl || 'No radio in this room'],
+    ['Database', Boolean(diag.db), diag.db ? `SQLite ${diag.db.sqlite} · ${diag.db.file}` : 'Not checked'],
+    ['Health endpoint', Boolean(diag.health && diag.health.ok), diag.health ? `ok · uptime ${fmtDuration(diag.health.uptime)}` : 'Not checked'],
+  ];
+  return h(
+    'div',
+    { class: 'grid' },
+    h(
+      'div',
+      { class: 'grid cols-4' },
+      statCard('Uptime', fmtDuration(S.system.uptimeSeconds), S.system.startedAt),
+      statCard('Memory', `${S.system.memoryMb} MB`, `Node ${S.system.node}`),
+      statCard('Environment', S.system.env, `Port ${S.system.dashboardPort}`),
+      statCard('Data directory', S.system.dataDir.split(/[\\/]/).pop() || S.system.dataDir, S.system.dataDir),
+    ),
+    card(
+      'Health checks',
+      'Live checks from the running process',
+      h(
+        'div',
+        { class: 'list' },
+        checks.map(([label, ok, detail]) =>
+          h(
+            'div',
+            { class: 'list-row' },
+            h('span', { class: `tag ${ok ? 'green' : 'red'}` }, ok ? 'ok' : 'check'),
+            h('span', { class: 'grow' }, label),
+            h('span', { class: 'muted mono' }, String(detail)),
+          ),
+        ),
+      ),
+    ),
+    card(
+      'IMVU capabilities',
+      'What the platform actually allows this bot to do',
+      h(
+        'table',
+        { class: 'table' },
+        h('thead', {}, h('tr', {}, ['Capability', 'Status', 'Detail'])),
+        h(
+          'tbody',
+          {},
+          Object.entries(caps).map(([name, entry]) =>
+            h(
+              'tr',
+              {},
+              h('td', { class: 'mono' }, name),
+              h('td', {}, h('span', { class: tagClassForCapability(entry.status) }, entry.label)),
+              h('td', { class: 'muted' }, entry.detail),
+            ),
+          ),
+        ),
+      ),
+    ),
+    card(
+      'Errors',
+      'Last error from each subsystem',
+      h(
+        'div',
+        { class: 'kv' },
+        kvRow('IMVU', S.imvu.lastError || 'None'),
+        kvRow('AI', S.ai.lastError || 'None'),
+        kvRow('Music', S.music.radioPush?.lastError || 'None'),
+        kvRow('Welcome', S.welcome.stats?.lastError || 'None'),
+      ),
+    ),
+  );
+}
 
 function navigate(page) {
   const target = PAGES.find((p) => p.id === page) ? page : 'overview';
